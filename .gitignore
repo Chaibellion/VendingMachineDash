@@ -1,0 +1,10 @@
+# Your own files: never part of a release, never touched by an update.
+.env
+data/
+logs/
+backups/
+tmp/
+node_modules/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

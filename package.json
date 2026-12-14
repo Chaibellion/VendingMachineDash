@@ -1,0 +1,29 @@
+{
+  "name": "vendingdash",
+  "version": "1.0.0-rc.2",
+  "private": true,
+  "description": "Read-only monitoring dashboard for Vending Machine farm bots on Windows",
+  "main": "server/index.js",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "migrate": "node server/db/migrate.js",
+    "ship": "node shipper/index.js",
+    "backup": "node scripts/backupDatabase.js",
+    "hash-password": "node scripts/hash-password.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^13.0.3",
+    "dotenv": "^17.4.2",
+    "express": "^5.2.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.15.0",
+    "globals": "^17.14.0",
+    "prettier": "^3.10.1"
+  },
+  "license": "MIT"
+}

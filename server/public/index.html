@@ -1,0 +1,682 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>VendingDash</title>
+    <link rel="stylesheet" href="/icons.css?v=1.0.0-rc.2" />
+    <link rel="stylesheet" href="/styles.css?v=1.0.0-rc.2" />
+  </head>
+  <body>
+    <div class="app" id="app" hidden>
+      <!-- Sidebar -->
+      <div class="sidebar" id="sidebar">
+        <div class="brand"><i class="ti ti-plant-2"></i><span class="label">VendingDash</span></div>
+        <div class="nav-scroll">
+          <div class="nav-group">
+            <div class="nav-label">Overview</div>
+            <a class="nav-item active" href="#/home" data-page="home">
+              <i class="ti ti-home"></i><span class="label">Home</span>
+            </a>
+            <a class="nav-item" href="#/alerts" data-page="alerts">
+              <i class="ti ti-bell"></i><span class="label">Alerts</span>
+            </a>
+            <a class="nav-item" href="#/resources" data-page="resources">
+              <i class="ti ti-coins"></i><span class="label">Resources</span>
+            </a>
+            <a class="nav-item" href="#/progress" data-page="progress">
+              <i class="ti ti-stairs-up"></i><span class="label">Progress</span>
+            </a>
+            <a class="nav-item" href="#/rally" data-page="rally">
+              <i class="ti ti-sword"></i><span class="label">Auto Rally</span>
+            </a>
+            <a class="nav-item" href="#/performance" data-page="performance">
+              <i class="ti ti-chart-line"></i><span class="label">Performance</span>
+            </a>
+            <a class="nav-item" href="#/actionconfig" data-page="actionconfig">
+              <i class="ti ti-adjustments"></i><span class="label">Action Config</span>
+            </a>
+          </div>
+        </div>
+        <div class="spacer"></div>
+        <div class="nav-group nav-admin">
+          <div class="nav-label">Admin</div>
+          <a class="nav-item" href="#/admin" data-page="admin">
+            <i class="ti ti-users"></i><span class="label">Players</span>
+          </a>
+        </div>
+        <button type="button" class="rail-toggle" id="sidebarToggle" aria-label="Expand or collapse the menu">
+          <i class="ti ti-chevron-right"></i><span class="label">Collapse</span>
+        </button>
+      </div>
+
+      <!-- Main -->
+      <div class="main">
+        <div class="topbar">
+          <div class="spacer"></div>
+          <div class="filter-wrap">
+            <button class="filter-btn" id="tabsBtn">
+              Tabs <span class="count" id="tabsCount">All</span>
+            </button>
+            <div class="filter-panel" id="tabsPanel">
+              <div class="bulk">
+                <button id="tabsSelectAll">Select all</button
+                ><button id="tabsDeselectAll">Deselect all</button>
+              </div>
+              <div class="filter-list" id="tabsList"></div>
+            </div>
+          </div>
+          <div class="filter-wrap">
+            <button class="filter-btn" id="playersBtn">
+              Players <span class="count" id="playersCount">All</span>
+            </button>
+            <div class="filter-panel" id="playersPanel">
+              <div class="bulk">
+                <button id="playersSelectAll">Select all</button
+                ><button id="playersDeselectAll">Deselect all</button>
+              </div>
+              <div class="filter-list" id="playersList"></div>
+            </div>
+          </div>
+          <div class="filter-wrap">
+            <button class="filter-btn" id="farmsBtn">
+              Farms <span class="count" id="farmsCount">All</span>
+            </button>
+            <div class="filter-panel" id="farmsPanel">
+              <input type="text" id="farmsSearch" placeholder="Search farms…" />
+              <div class="bulk">
+                <button id="farmsSelectAll">Select all</button
+                ><button id="farmsDeselectAll">Deselect all</button>
+              </div>
+              <div class="filter-list" id="farmsList"></div>
+            </div>
+          </div>
+          <div class="theme-select" id="themeSelect">
+            <button class="theme-select-btn" id="themeSelectBtn" aria-haspopup="true">
+              <span class="sw" id="themeSw"></span><span id="themeLabel">Default</span
+              ><i class="ti ti-chevron-down"></i>
+            </button>
+            <div class="theme-menu" id="themeMenu"></div>
+          </div>
+          <button class="filter-btn" id="logoutBtn">Log out</button>
+        </div>
+
+        <!-- HOME -->
+        <div class="page" id="page-home">
+          <h1 class="page-h1">Home</h1>
+          <div class="card status-tight" id="statusCard">
+            <div class="card-head static">
+              <h3>Status</h3>
+              <span class="status-updated"
+                ><span class="su-lbl">last updated</span> <b id="statusUpdatedVal">—</b></span
+              >
+            </div>
+            <div class="card-body flush">
+              <div class="status-bar">
+                <div class="status-card card-status">
+                  <p class="lbl">STATUS</p>
+                  <p class="val">
+                    <span class="bot-dot" id="botDot"></span><span class="bot-label" id="botLabel">…</span>
+                  </p>
+                  <p class="alert-line" id="statusAlertLine"></p>
+                  <p class="sub" id="watchdogLine"></p>
+                </div>
+                <div class="status-card card-cycle">
+                  <p class="lbl">Server cycle</p>
+                  <p class="val" id="serverCycleVal">—</p>
+                  <p class="sub" id="serverCycleSub">7d median: —</p>
+                </div>
+                <div class="status-card card-avg">
+                  <p class="lbl">Avg farm cycle</p>
+                  <p class="val" id="avgCycleVal">—</p>
+                  <p class="sub" id="avgCycleSub">—</p>
+                </div>
+                <div class="status-card card-fleet">
+                  <p class="lbl">Character status</p>
+                  <div class="fleet-counts">
+                    <div class="fleet-count">
+                      <p class="num st-running" id="fleetRunning">—</p>
+                      <p class="lbl2">Running</p>
+                    </div>
+                    <div class="fleet-count">
+                      <p class="num st-idle" id="fleetIdle">—</p>
+                      <p class="lbl2">Idle</p>
+                    </div>
+                    <div class="fleet-count">
+                      <p class="num st-slow" id="fleetSlow">—</p>
+                      <p class="lbl2">Slow</p>
+                    </div>
+                    <div class="fleet-count">
+                      <p class="num st-late" id="fleetLate">—</p>
+                      <p class="lbl2">Late</p>
+                    </div>
+                    <div class="fleet-count">
+                      <p class="num st-total" id="fleetTotal">—</p>
+                      <p class="lbl2">Total</p>
+                      <p class="lbl3" id="fleetAccounts"></p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="card" id="tabCycleCard" hidden>
+            <div class="card-head" id="tabCycleCardHead">
+              <h3>Server cycle by tab</h3>
+              <span class="tc-head-sub" id="tabCycleHeadSub"></span><span class="chev">▾</span>
+            </div>
+            <div class="card-body tc-body">
+              <div class="tc-grid" id="tabCycleGrid"></div>
+              <button class="tc-idle-toggle" id="tabCycleIdleToggle" hidden></button>
+            </div>
+          </div>
+          <!-- Auto Rally card (server/public/rally.js) -->
+          <div class="card" id="rallyCard" hidden>
+            <div class="card-head" id="rallyCardHead">
+              <h3>Auto Rally</h3>
+              <span class="tc-head-sub" id="rallyHeadSub"></span><span class="chev">▾</span>
+            </div>
+            <div class="card-body rl-home-body" id="rallyCardBody"></div>
+          </div>
+          <div class="card" id="alertsCard">
+            <div class="card-head" id="alertsCardHead">
+              <h3>Alerts</h3>
+              <span class="chev">▾</span>
+            </div>
+            <div class="card-body flush"><div class="alert-list" id="homeAlertList"></div></div>
+          </div>
+          <div class="table-toolbar">
+            <span class="ttl">Farms</span>
+            <div class="cols-wrap">
+              <button class="cols-btn" id="homeColsBtn" title="Columns">⋯</button>
+              <div class="cols-panel" id="homeColsPanel">
+                <div class="head-row">
+                  <h4>Columns</h4>
+                  <div class="bulk-link">
+                    <button id="homeColsSelectAll">Select all</button
+                    ><button id="homeColsDeselectAll">Deselect all</button>
+                  </div>
+                </div>
+                <div id="homeColsList"></div>
+              </div>
+            </div>
+          </div>
+          <div class="table-scroll" id="homeTableScroll">
+            <div class="header-row" id="homeHeaderRow"></div>
+            <div id="homeBodyRows"></div>
+          </div>
+        </div>
+
+        <!-- ALERTS -->
+        <div class="page" id="page-alerts" hidden>
+          <h1 class="page-h1">Alerts</h1>
+          <div class="card alert-stat-card" id="alertStatCard" style="--tile-color: var(--status-slow)">
+            <div class="alert-stat-hero">
+              <div>
+                <div class="hero-num" id="statHero">—</div>
+                <div class="hero-cap" id="statHeroCap">Alerts today</div>
+              </div>
+              <div class="hero-7d">
+                <svg viewBox="0 0 100 34" preserveAspectRatio="none" id="stat7d" class="stat7d-spark"></svg>
+                <p class="alert-trend-val stat7d-cap" id="stat7dCap"></p>
+              </div>
+              <div class="alert-pill-stack">
+                <div class="alert-pill-subrow" id="statLevelPills"></div>
+                <div class="alert-pill-subrow" id="statSourcePills"></div>
+              </div>
+            </div>
+            <div class="alert-trend-cols">
+              <div class="alert-trend-col">
+                <p class="alert-trend-subhead">By level</p>
+                <div id="statLevelTrend"></div>
+              </div>
+              <div class="alert-trend-col alert-trend-col-divided trend-right">
+                <p class="alert-trend-subhead">By source</p>
+                <div id="statSourceTrend"></div>
+              </div>
+            </div>
+          </div>
+          <div class="card gap-sm">
+            <div class="card-head static">
+              <h3>Inbox</h3>
+              <span class="count-badge" id="inboxCount"></span
+              ><span class="card-head-note">unread · grouped by issue</span
+              ><button class="chip push-right" id="ackAllInbox">Read all</button>
+            </div>
+            <div class="card-body inbox-body">
+              <div class="inbox-sort" id="inboxSort">
+                <span class="inbox-sort-lbl">Sort</span
+                ><button class="chip on" data-sort="severity">Severity</button
+                ><button class="chip" data-sort="count">Count</button
+                ><button class="chip" data-sort="recent">Most recent</button>
+              </div>
+              <div class="inbox" id="inbox"></div>
+            </div>
+          </div>
+          <div class="section-gap">
+            <div class="table-toolbar">
+              <span class="ttl">Log</span>
+              <div class="table-toolbar-right">
+                <input type="text" id="alertSearch" placeholder="Search events…" class="log-search" />
+                <div class="chip-row" id="levelChips">
+                  <button class="chip" data-level="info">Info</button
+                  ><button class="chip" data-level="success">Success</button
+                  ><button class="chip" data-level="warning">Warning</button
+                  ><button class="chip" data-level="error">Error</button>
+                </div>
+                <div class="chip-row" id="sourceChips">
+                  <button class="chip" data-source="dashboard">Dashboard</button
+                  ><button class="chip" data-source="bot">Vending Machine</button
+                  ><button class="chip" data-source="recovery">Recovery</button>
+                </div>
+                <button class="chip" id="ackAllBtn">Read all</button>
+              </div>
+            </div>
+            <div class="table-scroll" id="alertsTableScroll">
+              <div class="header-row" id="alertsHeaderRow">
+                <div class="header-cell">Time</div>
+                <div class="header-cell">Level</div>
+                <div class="header-cell">Farm</div>
+                <div class="header-cell">Event</div>
+                <div class="header-cell">Source</div>
+                <div class="header-cell">Status</div>
+              </div>
+              <div id="alertsBodyRows"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- RESOURCES -->
+        <div class="page" id="page-resources" hidden>
+          <h1 class="page-h1">Resources</h1>
+          <div class="summary-grid" id="resSummaryGrid"></div>
+          <div class="card">
+            <div class="card-head"><h3>Resource history</h3></div>
+            <div class="card-body">
+              <div class="chart-card">
+                <div class="chart-legend" id="chartLegend"></div>
+                <div class="chart-area" id="chartArea">
+                  <div class="chart-controls">
+                    <div class="chip-row" id="rangeChips">
+                      <button class="chip" data-range="24h">24h</button
+                      ><button class="chip" data-range="48h">48h</button
+                      ><button class="chip on" data-range="7d">7d</button
+                      ><button class="chip" data-range="30d">30d</button
+                      ><button class="chip" data-range="90d">90d</button
+                      ><button class="chip" data-range="All">All</button>
+                    </div>
+                  </div>
+                  <svg class="chart" id="chartSvg" viewBox="0 0 640 240"></svg>
+                  <p id="chartEmpty" class="dash chart-empty" hidden>No resource history yet.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="section-gap">
+            <div class="table-toolbar">
+              <span class="ttl">Farm resources</span>
+              <div class="chip-row" id="periodChips">
+                <button class="chip" data-period="24h">24h</button
+                ><button class="chip" data-period="48h">48h</button
+                ><button class="chip on" data-period="7d">7d</button
+                ><button class="chip" data-period="30d">30d</button
+                ><button class="chip" data-period="90d">90d</button
+                ><button class="chip" data-period="all">All</button>
+              </div>
+            </div>
+            <div class="table-scroll res-table-scroll" id="resTableScroll">
+              <div class="header-row" id="resHeaderRow"></div>
+              <div id="resBodyRows"></div>
+            </div>
+          </div>
+          <div class="section-gap">
+            <div class="table-toolbar"><span class="ttl">Tax summary</span></div>
+            <div class="table-scroll" id="taxTableScroll">
+              <div class="header-row" id="taxHeaderRow"></div>
+              <div id="taxBodyRows"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- PROGRESS (server/public/progress.js) -->
+        <div class="page" id="page-progress" hidden>
+          <h1 class="page-h1">Progress</h1>
+          <div class="chip-row pg-tabs" id="pgTabs">
+            <button class="chip on" data-tab="build"><i class="ti ti-hammer"></i> Build</button>
+            <button class="chip" data-tab="research"><i class="ti ti-flask"></i> Research</button>
+            <button class="chip" data-tab="training"><i class="ti ti-sword"></i> Training</button>
+          </div>
+          <div class="summary-grid pg-summary" id="pgSummary"></div>
+          <div class="table-toolbar">
+            <span class="ttl" id="pgTitle">Builds</span>
+            <div class="table-toolbar-right">
+              <div class="chip-row" id="pgOptions">
+                <button class="chip" data-opt="hideFinished">Hide finished</button>
+                <button class="chip" data-opt="sortByLevel">Sort by level</button>
+                <button class="chip" data-opt="blockedOnly">Blocked only</button>
+                <button class="chip" data-opt="showOff">Show farms with this off</button>
+              </div>
+              <div class="cols-wrap" data-tab-part="build">
+                <button class="cols-btn" id="pgColsBtn-build" title="Columns">⋯</button>
+                <div class="cols-panel" id="pgColsPanel-build">
+                  <div class="head-row">
+                    <h4>Columns</h4>
+                    <div class="bulk-link">
+                      <button id="pgColsSelectAll-build">Select all</button
+                      ><button id="pgColsDeselectAll-build">Deselect all</button>
+                    </div>
+                  </div>
+                  <div id="pgColsList-build"></div>
+                </div>
+              </div>
+              <div class="cols-wrap" data-tab-part="research" hidden>
+                <button class="cols-btn" id="pgColsBtn-research" title="Columns">⋯</button>
+                <div class="cols-panel" id="pgColsPanel-research">
+                  <div class="head-row">
+                    <h4>Columns</h4>
+                    <div class="bulk-link">
+                      <button id="pgColsSelectAll-research">Select all</button
+                      ><button id="pgColsDeselectAll-research">Deselect all</button>
+                    </div>
+                  </div>
+                  <div id="pgColsList-research"></div>
+                </div>
+              </div>
+              <div class="cols-wrap" data-tab-part="training" hidden>
+                <button class="cols-btn" id="pgColsBtn-training" title="Columns">⋯</button>
+                <div class="cols-panel" id="pgColsPanel-training">
+                  <div class="head-row">
+                    <h4>Columns</h4>
+                    <div class="bulk-link">
+                      <button id="pgColsSelectAll-training">Select all</button
+                      ><button id="pgColsDeselectAll-training">Deselect all</button>
+                    </div>
+                  </div>
+                  <div id="pgColsList-training"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="pg-section-title" data-section="build">
+            <i class="ti ti-hammer"></i> Build <span class="pg-section-n" id="pgSectionN-build"></span>
+          </div>
+          <div class="table-scroll pg-table" data-tab-part="build">
+            <div class="header-row" id="pgHeaderRow-build"></div>
+            <div id="pgBodyRows-build" class="pg-body"></div>
+          </div>
+          <div class="pg-section-title" data-section="research">
+            <i class="ti ti-flask"></i> Research <span class="pg-section-n" id="pgSectionN-research"></span>
+          </div>
+          <div class="table-scroll pg-table" data-tab-part="research" hidden>
+            <div class="header-row" id="pgHeaderRow-research"></div>
+            <div id="pgBodyRows-research" class="pg-body"></div>
+          </div>
+          <div class="pg-section-title" data-section="training">
+            <i class="ti ti-sword"></i> Training <span class="pg-section-n" id="pgSectionN-training"></span>
+          </div>
+          <div class="table-scroll pg-table" data-tab-part="training" hidden>
+            <div class="header-row" id="pgHeaderRow-training"></div>
+            <div id="pgBodyRows-training" class="pg-body"></div>
+          </div>
+          <p class="pg-count" id="pgCount"></p>
+        </div>
+        <div class="pg-drawer" id="pgDrawer" aria-hidden="true">
+          <div class="pg-drawer-head">
+            <div>
+              <div class="pg-drawer-title" id="pgDrawerTitle">—</div>
+              <div class="pg-drawer-sub" id="pgDrawerSub"></div>
+            </div>
+            <button class="pg-drawer-close" id="pgDrawerClose" title="Close"><i class="ti ti-x"></i></button>
+          </div>
+          <div class="pg-drawer-body" id="pgDrawerBody"></div>
+        </div>
+
+        <!-- AUTO RALLY (server/public/rally.js) -->
+        <div class="page" id="page-rally" hidden>
+          <h1 class="page-h1">Auto Rally</h1>
+          <div class="card">
+            <div class="card-head static">
+              <h3>Now</h3>
+              <span class="tc-head-sub" id="rlNowSub"></span>
+            </div>
+            <div class="card-body rl-home-body" id="rlNow"></div>
+          </div>
+          <div class="card">
+            <div class="card-head static">
+              <h3>Rallies</h3>
+              <span class="card-head-note" id="rlSince"></span>
+            </div>
+            <div class="card-body flush"><div class="rl-counts" id="rlCounts"></div></div>
+          </div>
+          <div class="card">
+            <div class="card-head static">
+              <h3>Last 24 hours</h3>
+              <span class="card-head-note">per hour, your time</span>
+            </div>
+            <div class="card-body">
+              <div class="rl-legend">
+                <span><i class="rl-key rl-started"></i> Started</span
+                ><span><i class="rl-key rl-joined"></i> Joined</span>
+              </div>
+              <div class="rl-chart" id="rlChart"></div>
+            </div>
+          </div>
+          <div class="rl-two">
+            <div class="card">
+              <div class="card-head static"><h3>Own rallies by leader level</h3></div>
+              <div class="card-body" id="rlLevels"></div>
+            </div>
+            <div class="card">
+              <div class="card-head static">
+                <h3>Problems</h3>
+                <span class="card-head-note">last 24 h</span>
+              </div>
+              <div class="card-body" id="rlProblemCounts"></div>
+            </div>
+          </div>
+          <div class="section-gap">
+            <div class="table-toolbar">
+              <span class="ttl">Visits</span><span class="ac-count">newest first</span>
+            </div>
+            <div class="table-scroll table-short" id="rlVisitsScroll">
+              <div class="header-row" id="rlVisitsHead"></div>
+              <div id="rlVisitsBody"></div>
+            </div>
+          </div>
+          <div class="section-gap">
+            <div class="table-toolbar"><span class="ttl">Recent problems</span></div>
+            <div class="table-scroll table-short" id="rlProblemsScroll">
+              <div class="header-row" id="rlProblemsHead"></div>
+              <div id="rlProblemsBody"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- PERFORMANCE -->
+        <div class="page" id="page-performance" hidden>
+          <h1 class="page-h1">Performance</h1>
+          <div class="table-toolbar">
+            <span class="ttl">Farm timings</span>
+            <div class="chip-row" id="perfMatrixRangeChips">
+              <button class="chip" data-range="24h">24h</button
+              ><button class="chip" data-range="48h">48h</button
+              ><button class="chip on" data-range="7d">7d</button
+              ><button class="chip" data-range="30d">30d</button
+              ><button class="chip" data-range="90d">90d</button
+              ><button class="chip" data-range="all">All</button>
+            </div>
+          </div>
+          <div class="table-scroll" id="perfMatrixTableScroll">
+            <div class="header-row" id="perfMatrixHeaderRow"></div>
+            <div id="perfMatrixBodyRows"></div>
+          </div>
+          <div class="section-gap">
+            <div class="table-toolbar"><span class="ttl">Actions timings</span></div>
+            <div class="table-scroll" id="perfActionsTableScroll">
+              <div class="header-row" id="perfActionsHeaderRow"></div>
+              <div id="perfActionsBodyRows"></div>
+            </div>
+          </div>
+          <div class="section-gap">
+            <div class="table-toolbar">
+              <span class="ttl">Recoveries</span><span class="ac-count" id="perfRecSummary"></span>
+            </div>
+            <div class="table-scroll table-short" id="perfRecTableScroll">
+              <div class="header-row" id="perfRecHeaderRow"></div>
+              <div id="perfRecBodyRows"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ACTION CONFIG -->
+        <div class="page" id="page-actionconfig" hidden>
+          <h1 class="page-h1">Action Config</h1>
+          <div class="card">
+            <div class="card-head static">
+              <h3>Fleet overview</h3>
+              <span class="ac-count" id="acSummary"></span>
+              <div class="grow"></div>
+              <input class="ac-search" id="acSearch" placeholder="Search farms…" />
+            </div>
+            <div class="card-body">
+              <div class="ac-toolbar">
+                <div class="chip-row" id="acFilters">
+                  <button class="chip on" data-f="all">All farms</button
+                  ><button class="chip" data-f="gaps">Missing core actions</button
+                  ><button class="chip" data-f="off">Has actions off</button>
+                </div>
+                <div class="grow"></div>
+                <div class="chip-row" id="acSorts">
+                  <button class="chip on" data-s="name">Name</button
+                  ><button class="chip" data-s="enabled">Most enabled</button>
+                </div>
+              </div>
+              <div class="ac-matrix-scroll" id="acMatrixScroll"><div id="acMatrix"></div></div>
+              <div class="ac-legend">
+                <span><i class="ac-dot on"></i> enabled</span><span><i class="ac-dot off"></i> disabled</span
+                ><span class="ac-count">click a farm to inspect it below</span>
+              </div>
+            </div>
+          </div>
+          <div class="card section-gap">
+            <div class="card-head static">
+              <div class="ac-farm-head">
+                <div class="ac-nav" id="acPrev" title="Previous farm">‹</div>
+                <div class="ac-nav" id="acNext" title="Next farm">›</div>
+                <div>
+                  <div class="ac-title" id="acTitle">—</div>
+                  <div class="ac-sub" id="acSub"></div>
+                </div>
+                <div class="ac-res-strip" id="acResStrip"></div>
+              </div>
+            </div>
+            <div class="card-body" id="acDrill"></div>
+          </div>
+        </div>
+
+        <!-- ADMIN / PLAYERS -->
+        <div class="page" id="page-admin" hidden>
+          <div class="admin-head">
+            <div>
+              <h1 class="page-h1">Players</h1>
+              <p class="page-lede">
+                Operator-only. Each player gets a unique link that scopes the dashboard to their own farms.
+              </p>
+            </div>
+            <div class="grow"></div>
+            <button class="admin-btn primary" id="adminAddPlayer">
+              <i class="ti ti-plus"></i> Add player
+            </button>
+          </div>
+          <div class="card gap-md">
+            <div class="card-body admin-body">
+              <div class="add-form" id="adminAddForm">
+                <input type="text" id="adminAddName" placeholder="Player name…" /><button
+                  class="admin-btn primary"
+                  id="adminAddCreate"
+                >
+                  Create link</button
+                ><button class="admin-btn" id="adminAddCancel">Cancel</button>
+              </div>
+              <div class="table-scroll admin-table">
+                <div class="header-row">
+                  <div class="header-cell">Player name</div>
+                  <div class="header-cell">Link</div>
+                  <div class="header-cell center">Farms</div>
+                  <div class="header-cell">Last active</div>
+                  <div class="header-cell">Actions</div>
+                </div>
+                <div id="adminBody"></div>
+              </div>
+              <div class="admin-toast" id="adminToast"></div>
+            </div>
+          </div>
+          <div class="card section-gap">
+            <div class="card-head static"><h3>Bulk assign farms</h3></div>
+            <div class="card-body">
+              <p class="page-lede lede-tight">
+                Assign farms matching a name pattern to a player in one action.
+              </p>
+              <div class="bulk-row">
+                <div class="bulk-field">
+                  <label>Name pattern</label><input type="text" id="bulkPattern" placeholder="e.g. Iron*" />
+                </div>
+                <div class="bulk-field">
+                  <label>Assign to player</label
+                  ><select id="bulkPlayer"></select>
+                </div>
+                <button class="admin-btn" id="bulkPreview">Preview matches</button>
+                <span class="bulk-result" id="bulkResult"></span>
+                <button class="admin-btn primary" id="bulkAssign" disabled>Assign farms</button>
+              </div>
+            </div>
+          </div>
+          <div class="card section-gap">
+            <div class="card-head static"><h3>Auto-hide patterns</h3></div>
+            <div class="card-body">
+              <p class="page-lede lede-tight">
+                Farms whose name matches a pattern are hidden automatically — including throwaway instances
+                created later. <span class="mono">*</span> matches any run of characters,
+                <span class="mono">?</span> one character. Adding a pattern also hides farms that already
+                match it.
+              </p>
+              <div class="bulk-row">
+                <div class="bulk-field">
+                  <label>Name pattern</label
+                  ><input type="text" id="hiddenPatternInput" placeholder="e.g. NewAccount*" />
+                </div>
+                <button class="admin-btn primary" id="hiddenPatternAdd">Add pattern</button>
+                <span class="bulk-result" id="hiddenPatternResult"></span>
+              </div>
+              <div class="pattern-list" id="hiddenPatternList"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Login -->
+    <div id="login" hidden>
+      <div class="login-box">
+        <div class="login-brand">VendingDash</div>
+        <form id="loginForm">
+          <input
+            type="password"
+            id="loginPassword"
+            placeholder="Password"
+            autocomplete="current-password"
+            class="login-input"
+          />
+          <button type="submit" class="admin-btn primary login-submit">Sign in</button>
+          <p id="loginError" class="login-error"></p>
+        </form>
+      </div>
+    </div>
+
+    <script src="/app.js?v=1.0.0-rc.2"></script>
+    <script src="/pages.js?v=1.0.0-rc.2"></script>
+    <script src="/progress.js?v=1.0.0-rc.2"></script>
+    <script src="/rally.js?v=1.0.0-rc.2"></script>
+  </body>
+</html>
