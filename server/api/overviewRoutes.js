@@ -1,16 +1,18 @@
 'use strict';
 
-const { characterLabel } = require('./characters');
+const { characterFields } = require('./characters');
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const { buildStatusCalculator, median } = require('./statusCalculator');
-const { resolveFilteredFarmIds } = require('./scope');
+const { resolveFilteredFarmIds, toArray } = require('./scope');
 const { buildTabSummary } = require('./tabSummary');
 const { FARM_CH_SQL, CHARACTER_CH_SQL } = require('./chLevel');
-const { requestTimeZone, startOfDay } = require('./timeZone');
+const { tribeFields } = require('./tribe');
+const { successCount, uptimePercent } = require('./visitOutcome');
+const { KNOWN, UNKNOWN } = require('../visitCharacters');
 
-// The bot watchdog's own status file (scripts/watchdog/watchdog.js, docs/Bot_Watchdog_Plan.md),
+// The bot watchdog's own status file (scripts/watchdog/watchdog.js),
 // for the Status card: on / paused / stopped, dry run or live. Not checked in 5 minutes = off.
 const WATCHDOG_STATUS = path.join(__dirname, '..', '..', 'data', 'watchdog', 'status.json');
 function readWatchdogStatus(now, file = WATCHDOG_STATUS) {
@@ -41,7 +43,7 @@ function groupBy(rows, key) {
 }
 
 const HOUR_MS = 60 * 60 * 1000;
-const VISIT_WINDOW_MS = 7 * 24 * HOUR_MS; // "Avg cycle": the median visit of the last 7 days
+const VISIT_WINDOW_MS = 7 * 24 * HOUR_MS; // "Visit length": the median visit of the last 7 days
 
 // --- Prepared statements ------------------------------------------------------------------
 
@@ -52,20 +54,25 @@ function farmStatements(db) {
   const FARM_ORDER = 'ORDER BY (f.instance_id IS NULL), f.instance_id, f.name COLLATE NOCASE';
   return {
     farmsForOperator: db.prepare(`
-    SELECT f.id, f.name, ${FARM_CH_SQL} AS ch_level, f.player_id, f.active, f.instance_id, f.notes, p.name as owner_name,
+    SELECT f.id, f.name, ${FARM_CH_SQL} AS ch_level, f.tribe, f.tribe_at, f.tribe_manual, f.tab, f.bot_group, f.player_id, f.active, f.instance_id, f.starred_count, p.name as owner_name,
+      f.device_id, f.game_version, f.last_logout_reason, f.device_info_at,
       (SELECT t.kind FROM bot_tabs t WHERE t.name = f.tab) AS tab_kind
     FROM visible_farms f LEFT JOIN players p ON p.id = f.player_id
     ${FARM_ORDER}
   `),
-    // Home asks a handful of grouped questions for every farm at once (docs/Code_Review.md
-    // step 8), not several per farm and per character.
-    runsToday: db.prepare(`SELECT farm_id, status FROM farm_runs WHERE started_at >= ?`),
-    recoveryRowsToday: db.prepare(
-      `SELECT farm_id, occurred_at FROM recovery_events WHERE occurred_at >= ? ORDER BY farm_id, occurred_at`,
+    // Hidden farms count too: their emulator logs the others out all the same.
+    deviceIds: db.prepare(
+      `SELECT id, instance_id, device_id FROM farms WHERE active = 1 AND device_id IS NOT NULL`,
     ),
-    // Rolling success counts (not calendar "today") — one GROUP BY per window for all farms.
-    successSince: db.prepare(
-      `SELECT farm_id, COUNT(*) as n FROM farm_runs WHERE status = 'success' AND started_at >= ? GROUP BY farm_id`,
+    // Home asks a handful of grouped questions for every farm at once, not several per farm
+    // and per character.
+    // Visits by start time, for Uptime % and Success 12h / 24h (visitOutcome.js).
+    visitsStartedSince: db.prepare(
+      `SELECT farm_id, started_at, ended_at, status, abort_reason, actions_ran, actions_failed
+       FROM farm_runs WHERE started_at >= ?`,
+    ),
+    recoveriesSince: db.prepare(
+      `SELECT farm_id, occurred_at FROM recovery_events WHERE occurred_at >= ? ORDER BY farm_id, occurred_at`,
     ),
     // Was hardcoded to id='main' — a leftover from local dev testing (the shipper's
     // example config defaults serverId to "main"), which silently matched nothing
@@ -73,13 +80,18 @@ function farmStatements(db) {
     // active server instead works regardless of what it's actually named.
     mostRecentServer: db.prepare(`SELECT * FROM servers ORDER BY last_ingest_at DESC LIMIT 1`),
     activeSessions: db.prepare(`SELECT COUNT(*) as n FROM farm_runs WHERE ended_at IS NULL`),
+    // The Groups filter's choices, whatever the current filter; NULL = farms without a group.
+    botGroups: db.prepare(
+      `SELECT bot_group AS name, COUNT(*) AS farms FROM visible_farms
+       GROUP BY bot_group ORDER BY (bot_group IS NULL), bot_group COLLATE NOCASE`,
+    ),
     activeFarmIds: db.prepare(`SELECT id FROM visible_farms WHERE active = 1`),
     // Each farm's newest snapshot, any character: the resource columns of a one-character row
     // (the same figure as the Resources page's total for that farm).
     latestFarmSnapshots: db.prepare(`
     SELECT farm_id, food, wood, stone, gold, MAX(ts) AS ts FROM resource_snapshots GROUP BY farm_id
   `),
-    // Real visits of the last 7 days (skipped turns left out), boot included: "Avg cycle".
+    // Real visits of the last 7 days (skipped turns left out), boot included: "Visit length".
     visitsSince: db.prepare(`
     SELECT farm_id, duration_seconds, boot_seconds FROM farm_runs
     WHERE status != 'aborted' AND started_at >= ? AND duration_seconds IS NOT NULL
@@ -89,12 +101,11 @@ function farmStatements(db) {
 
 function characterStatements(db) {
   return {
-    // Two-character farms (docs/Characters.md): a farm whose one emulator instance plays two
-    // in-game characters gets one row per character, named by /ingest/profile and the log.
-    // A farm with no active characters rows stays a single account-level row.
+    // One row per character. A farm the bot hasn't listed or played yet has
+    // none and stays a single account-level row.
     allCharacters: db.prepare(
       // CH level: Build check, else Resource Count, else the manual entry (chLevel.js).
-      `SELECT c.id, c.farm_id, c.position, c.name, ${CHARACTER_CH_SQL} AS ch_level FROM active_characters c ORDER BY c.farm_id, c.position`,
+      `SELECT c.id, c.farm_id, c.position, c.name, c.game_id, c.new_since, ${CHARACTER_CH_SQL} AS ch_level, c.tribe, c.tribe_at, c.tribe_manual FROM active_characters c ORDER BY c.farm_id, c.position`,
     ),
     // Each character's newest resource snapshot (SQLite takes the other columns from the
     // row with MAX(ts)).
@@ -114,65 +125,94 @@ function characterStatements(db) {
     // A character idle for over a week: its newest visit.
     lastVisitOfCharacter: db.prepare(
       `SELECT cr.run_id FROM character_routines cr JOIN farm_runs r ON r.id = cr.run_id
-       WHERE cr.character_id = ? AND r.ended_at IS NOT NULL ORDER BY cr.ended_at DESC LIMIT 1`,
+       WHERE cr.character_id = ? AND COALESCE(cr.unsure, ${KNOWN}) <> ${UNKNOWN} AND r.ended_at IS NOT NULL
+       ORDER BY cr.ended_at DESC LIMIT 1`,
     ),
   };
 }
 
 const ROUTINES_IN_VISITS = `
-  SELECT cr.run_id, cr.character_id, cr.ended_at AS routine_ended_at,
+  SELECT cr.run_id, cr.farm_id, cr.character_id, cr.unsure, cr.ended_at AS routine_ended_at,
          r.started_at, r.ended_at, r.boot_seconds, r.status
   FROM character_routines cr JOIN farm_runs r ON r.id = cr.run_id`;
 const ROUTINES_ORDER = 'AND r.ended_at IS NOT NULL ORDER BY cr.run_id, cr.ended_at, cr.id';
 
-// Everything Home needs, for every farm at once. "Today" (uptime, recoveries) starts at
-// midnight in the viewer's time zone, `tz`.
-function loadHomeData(s, computeForFarms, allFarms, now, tz) {
-  const todayStart = startOfDay(now, tz);
-  const successSince = (ms) => new Map(s.successSince.all(now - ms).map((r) => [r.farm_id, r.n]));
+// Everything Home needs, for every farm at once. Uptime, successes and recoveries count back from
+// now (24 or 12 hours), never from midnight.
+function loadHomeData(s, computeForFarms, allFarms, now, isOperator) {
+  const dayAgo = now - 24 * HOUR_MS;
+  const recentVisits = s.visitsStartedSince.all(dayAgo);
+  const routines = s.routinesInVisitsSince.all(now - VISIT_WINDOW_MS);
   return {
-    success12h: successSince(12 * HOUR_MS),
-    success24h: successSince(24 * HOUR_MS),
+    now,
+    isOperator,
+    visits12h: groupBy(
+      recentVisits.filter((r) => r.started_at >= now - 12 * HOUR_MS),
+      'farm_id',
+    ),
+    visits24h: groupBy(recentVisits, 'farm_id'),
     statusOf: computeForFarms(
       allFarms.map((f) => f.id),
       now,
     ),
-    runsToday: groupBy(s.runsToday.all(todayStart), 'farm_id'),
-    recoveriesToday: groupBy(s.recoveryRowsToday.all(todayStart), 'farm_id'),
+    recoveries24h: groupBy(s.recoveriesSince.all(dayAgo), 'farm_id'),
     charactersOf: groupBy(s.allCharacters.all(), 'farm_id'),
     charSnapshot: new Map(s.latestCharSnapshots.all().map((r) => [`${r.farm_id}:${r.character_id}`, r])),
     farmSnapshot: new Map(s.latestFarmSnapshots.all().map((r) => [r.farm_id, r])),
-    visitMedian: visitMedians(s.visitsSince.all(now - VISIT_WINDOW_MS)),
-    sharesOf: groupBy(characterShares(s.routinesInVisitsSince.all(now - VISIT_WINDOW_MS)), 'character_id'),
+    visitLengths: visitLengths(s.visitsSince.all(now - VISIT_WINDOW_MS)),
+    deviceSharedWith: sharedDeviceCounts(s.deviceIds.all()),
+    sharesOf: groupBy(characterShares(routines), 'character_id'),
+    unsureFarms: unsureFarms(routines),
   };
 }
 
-// A two-character visit split between its characters (owner, 2026-12-13), in the order they
+// A visit split between its characters, however many, in the order they
 // played: the first from the emulator's launch to the end of its routine (boot, game load, IGG
 // check, its actions), each next one from there to the end of its own routine (the switch, its
 // actions), and the last one on to the visit's close. The shares add up to the whole visit.
 // `rows`: routines with their visit (ROUTINES_IN_VISITS), ordered by visit, then routine end.
-// Returns [{ character_id, ended_at, seconds, status }], one per routine.
+// Returns [{ character_id, ended_at, seconds, status }], one per character and visit (a character
+// played twice in a visit gets both parts). A part that could be any of several characters'
+// (UNKNOWN, visitCharacters.js) is nobody's: its time is left out.
 function characterShares(rows) {
   const out = [];
   for (const [, routines] of groupBy(rows, 'run_id')) {
     const visit = routines[0];
     let from = visit.started_at - (visit.boot_seconds ?? 0) * 1000;
+    const shares = new Map();
     routines.forEach((r, i) => {
       const to = i === routines.length - 1 ? visit.ended_at : r.routine_ended_at;
-      out.push({
-        character_id: r.character_id,
-        ended_at: to,
-        seconds: Math.round((to - from) / 1000),
-        status: visit.status,
-      });
+      if (r.unsure !== UNKNOWN) {
+        const before = shares.get(r.character_id)?.seconds ?? 0;
+        shares.set(r.character_id, {
+          character_id: r.character_id,
+          ended_at: to,
+          seconds: before + Math.round((to - from) / 1000),
+          status: visit.status,
+        });
+      }
       from = to;
     });
+    out.push(...shares.values());
   }
   return out;
 }
 
-// A character's Last cycle / Avg cycle / vs median from its shares of the last 7 days (oldest
+// The farms whose newest visit couldn't be split between their characters for certain -> Map farm id
+// -> the characters known to have played it all the same. The others get a "?" on Home.
+function unsureFarms(rows) {
+  const newest = new Map();
+  for (const [, routines] of groupBy(rows, 'run_id')) newest.set(routines[0].farm_id, routines);
+  const out = new Map();
+  for (const [farmId, routines] of newest) {
+    if (!routines.some((r) => r.unsure)) continue;
+    const known = routines.filter((r) => r.unsure === KNOWN).map((r) => r.character_id);
+    out.set(farmId, new Set(known));
+  }
+  return out;
+}
+
+// A character's Last visit / Visit length / vs usual from its shares of the last 7 days (oldest
 // first; `last` its newest share, maybe older). Without any share yet, an even split of the
 // farm's visit over its `n` characters.
 function characterTimes(base, n, recent, last) {
@@ -193,7 +233,7 @@ function characterTimes(base, n, recent, last) {
   };
 }
 
-// A visit from the emulator's launch to its close (owner, 2026-12-13): the turn itself
+// A visit from the emulator's launch to its close: the turn itself
 // ("farming starts" … "turn done") plus its boot (migration 021), when the visit booted its
 // own emulator. Null for a visit with no length yet.
 function visitSeconds(run) {
@@ -201,10 +241,30 @@ function visitSeconds(run) {
   return run.duration_seconds + (run.boot_seconds ?? 0);
 }
 
-// Each farm's median visit (boot included) -> Map farm id -> seconds.
-function visitMedians(rows) {
+// Each farm's visits (boot included) -> Map farm id -> { median, count, total } in seconds. The
+// median is the farm's usual visit; count and total are for the average over all visits.
+function visitLengths(rows) {
   const out = new Map();
-  for (const [farmId, runs] of groupBy(rows, 'farm_id')) out.set(farmId, median(runs.map(visitSeconds)));
+  for (const [farmId, runs] of groupBy(rows, 'farm_id')) {
+    const seconds = runs.map(visitSeconds);
+    out.set(farmId, {
+      median: median(seconds),
+      count: seconds.length,
+      total: seconds.reduce((a, b) => a + b, 0),
+    });
+  }
+  return out;
+}
+
+// How many farms on other instances have the same device ID -> Map farm id -> count (only farms
+// with any). Farms on one instance share its ID by design and don't count.
+function sharedDeviceCounts(rows) {
+  const out = new Map();
+  for (const [, farms] of groupBy(rows, 'device_id')) {
+    const perInstance = groupBy(farms, 'instance_id');
+    if (perInstance.size < 2) continue;
+    for (const f of farms) out.set(f.id, farms.length - perInstance.get(f.instance_id).length);
+  }
   return out;
 }
 
@@ -217,13 +277,7 @@ const resourceColumns = (snap) => ({
   gold: snap ? snap.gold : null,
 });
 
-// Today's visits: how many succeeded, as a percentage with one decimal (null with none).
-function uptimePercent(runs) {
-  const successToday = runs.filter((r) => r.status === 'success').length;
-  return runs.length ? Math.round((successToday / runs.length) * 1000) / 10 : null;
-}
-
-// A farm in the Auto Rally tab (docs/Auto_Rally_Plan.md) stays in one long visit for 10 minutes
+// A farm in the Auto Rally tab stays in one long visit for 10 minutes
 // to several hours and logs its one action only at the end, so "slow" means nothing there:
 // it is running while a visit is open, else idle (or late, if it hasn't had a visit for long).
 function rallyStatus(calc) {
@@ -235,7 +289,8 @@ function makeFarmRow(d, f) {
   const calc = d.statusOf.get(f.id);
   const last = calc.lastRun;
   const lastSeconds = visitSeconds(last);
-  const med = d.visitMedian.get(f.id) ?? null;
+  const visits = d.visitLengths.get(f.id);
+  const med = visits?.median ?? null;
   const rally = f.tab_kind === 'Rally';
   return {
     farm_id: f.id,
@@ -245,26 +300,38 @@ function makeFarmRow(d, f) {
     owner_name: f.owner_name,
     player_id: f.player_id,
     ch_level: f.ch_level,
+    ...tribeFields(f),
+    // Operator only: players aren't told how the bot is organised.
+    ...(d.isOperator ? { tab: f.tab, bot_group: f.bot_group } : {}),
     active: !!f.active,
     // The bot tab's kind (Farms, Rally, …): a Rally farm's long visits stay out of the
-    // Status card's "Avg farm cycle".
+    // Status card's "Avg visit length".
     tab_kind: f.tab_kind ?? null,
     // Inactive farms are intentionally off — never show slow/late alert styling
     // for an account that isn't supposed to be running.
     status: !f.active ? 'idle' : rally ? rallyStatus(calc) : calc.status,
     last_run_ended_at: last ? last.ended_at : null,
-    // "Last cycle" / "Avg cycle" / "vs median": whole visits, launch to close (visitSeconds).
+    // "Last visit" / "Visit length" / "vs usual": whole visits, launch to close (visitSeconds).
     last_run_duration_seconds: lastSeconds,
     farm_cycle_7d_median_seconds: med,
     vs_median_seconds: lastSeconds != null && med != null ? lastSeconds - med : null,
-    // The farm's whole median visit, also on its character rows (the Status card's average).
-    visit_7d_median_seconds: med,
-    recovery_count_today: (d.recoveriesToday.get(f.id) || []).length,
-    uptime_pct_today: uptimePercent(d.runsToday.get(f.id) || []),
-    success_count_12h: d.success12h.get(f.id) || 0,
-    success_count_24h: d.success24h.get(f.id) || 0,
-    notes: f.notes,
-    // Character-level fields — filled in by expandCharacters for merged accounts.
+    // The farm's whole visits, also on its character rows (the Status card's average).
+    visits_7d_count: visits?.count ?? 0,
+    visits_7d_seconds: visits?.total ?? 0,
+    recovery_count_24h: (d.recoveries24h.get(f.id) || []).length,
+    uptime_pct_24h: uptimePercent(d.visits24h.get(f.id) || []),
+    success_count_12h: successCount(d.visits12h.get(f.id) || []),
+    success_count_24h: successCount(d.visits24h.get(f.id) || []),
+    // From the bot's line at the start of each turn (bot 1.1 on); the same for both characters.
+    device_id: f.device_id,
+    device_shared_with: d.deviceSharedWith.get(f.id) || 0,
+    game_version: f.game_version,
+    last_logout_reason: f.last_logout_reason,
+    device_info_at: f.device_info_at,
+    starred_count: f.starred_count,
+    // Character-level fields, filled in by expandCharacters.
+    is_new: false,
+    visit_unsure: false,
     is_character: false,
     character_id: null,
     character_position: null,
@@ -276,29 +343,25 @@ function makeFarmRow(d, f) {
   };
 }
 
-function characterRow(base, c, n, snap, times, recoveries) {
+function characterRow(base, fields, c, snap, times, recoveries) {
   return {
     ...base,
+    ...fields,
     row_key: `${base.farm_id}:${c.id}`,
-    is_character: true,
-    character_id: c.id,
-    character_position: c.position,
-    character_name: c.name,
-    character_count: n,
-    name: characterLabel(c, base.name),
     ch_level: c.ch_level != null ? c.ch_level : base.ch_level,
+    ...tribeFields(c), // its own only: a farm's characters can be in different tribes
     ...times,
-    recovery_count_today: recoveries,
+    recovery_count_24h: recoveries,
     ...resourceColumns(snap),
   };
 }
 
 // --- Character rows -----------------------------------------------------------------------
 
-// Today's recoveries of one farm, counted per character (by who was active at the time).
+// One farm's recoveries of the last 24 hours, counted per character (by who was active at the time).
 function recoveryCountsByCharacter(s, d, farmId) {
   const counts = new Map();
-  for (const r of d.recoveriesToday.get(farmId) || []) {
+  for (const r of d.recoveries24h.get(farmId) || []) {
     const at = s.characterAtTime.get(farmId, r.occurred_at);
     const owner = at ? at.character_id : null;
     counts.set(owner, (counts.get(owner) || 0) + 1);
@@ -306,16 +369,17 @@ function recoveryCountsByCharacter(s, d, farmId) {
   return counts;
 }
 
-// One farm row becomes N character rows for a merged account (N = its characters
-// rows), else stays a single account-level row. The character's own CH (the two
-// cities differ) overrides the account-level ch_level. Each character shows its own share of
-// the visits (characterShares); uptime and success counts stay shared, as a visit
-// (farm_runs) covers both characters.
+// One farm row becomes one row per character. The character's own CH (each has its own city)
+// overrides the hand-entered one. With several, each shows its own share of the visits
+// (characterShares); an only character has the whole visit. Uptime and success counts stay
+// shared, as a visit (farm_runs) covers them all.
 function expandCharacters(s, d, base) {
   const chars = d.charactersOf.get(base.farm_id) || [];
   if (!chars.length) return [base];
   const n = chars.length;
+  const alone = n === 1;
   const ownTimes = (characterId) => {
+    if (alone) return {};
     const recent = d.sharesOf.get(characterId) || [];
     return characterTimes(
       base,
@@ -324,10 +388,14 @@ function expandCharacters(s, d, base) {
       recent.length ? recent[recent.length - 1] : lastShare(s, characterId),
     );
   };
-  const recoveryCounts = recoveryCountsByCharacter(s, d, base.farm_id);
+  const recoveryCounts = alone ? null : recoveryCountsByCharacter(s, d, base.farm_id);
   return chars.map((c) => {
     const snap = d.charSnapshot.get(`${base.farm_id}:${c.id}`);
-    return characterRow(base, c, n, snap, ownTimes(c.id), recoveryCounts.get(c.id) || 0);
+    const recoveries = alone ? base.recovery_count_24h : recoveryCounts.get(c.id) || 0;
+    const fields = characterFields(c, chars, base.account_name, d.now);
+    const known = d.unsureFarms.get(base.farm_id);
+    const row = characterRow(base, fields, c, snap, ownTimes(c.id), recoveries);
+    return { ...row, visit_unsure: !alone && known !== undefined && !known.has(c.id) };
   });
 }
 
@@ -366,8 +434,8 @@ function fleetCycles(activeCalcs, now) {
   };
 }
 
-// Per-tab cycles (docs/Tab_Cycle_Plan.md). With tabs known, the Status card's single
-// "Server cycle" is the main tab's (owner, 2026-12-11), since one figure across tabs
+// Per-tab cycles. With tabs known, the Status card's single
+// "Server cycle" is the main tab's, since one figure across tabs
 // mixes a ~5 h tab with a ~30 h one; without tab data it stays fleet-wide.
 function serverCycle(mainTab, fleet) {
   const fromTab = mainTab && (mainTab.current_cycle_minutes != null || mainTab.usual_cycle_minutes != null);
@@ -379,8 +447,8 @@ function serverCycle(mainTab, fleet) {
   };
 }
 
-// Farm Status counts characters (docs/Characters.md): a two-character farm counts twice,
-// and both its characters share the farm's status. The accounts behind them are counted too.
+// Farm Status counts characters: a farm counts once per character, and
+// they all share the farm's status. The accounts behind them are counted too.
 function statusCounts(allFarmRows, allRows, summaryIds) {
   const activatedRows = allFarmRows.filter(
     (row) => row.active && (!summaryIds || summaryIds.has(row.farm_id)),
@@ -410,20 +478,23 @@ function buildServerSummary(s, req, now, { statusOf, mainTab, statusCountsOf }) 
     s.activeFarmIds.all().map((row) => statusOf.get(row.id)),
     now,
   );
+  const cycle = serverCycle(mainTab, fleet);
   return {
     bot_running: !!(server && server.bot_running),
     active_sessions: activeSessions,
     ...statusCountsOf,
-    ...serverCycle(mainTab, fleet),
+    ...cycle,
+    server_cycle_tab: req.scope.isOperator ? cycle.server_cycle_tab : null,
     watchdog: req.scope.isOperator ? readWatchdogStatus(now) : null,
     last_ingest_at: server ? server.last_ingest_at : null,
   };
 }
 
-// The top bar's Tabs filter narrows the card to the chosen tabs (the Status card stays
-// server-wide, like Players/Farms).
+// The tab cycle card's tiles: none for a player link. The top bar's Tabs filter narrows them to
+// the chosen tabs (the Status card stays server-wide, like Players/Farms).
 function filterTabs(req, allTabs) {
-  const tabsFilter = req.scope.isOperator ? [].concat(req.query.tabs ?? []).map(String) : [];
+  if (!req.scope.isOperator) return [];
+  const tabsFilter = toArray(req.query.tabs).map(String);
   return tabsFilter.length ? allTabs.filter((t) => tabsFilter.includes(t.name)) : allTabs;
 }
 
@@ -437,14 +508,15 @@ function buildOverviewRouter(db) {
 
   router.get('/overview', (req, res) => {
     const now = Date.now();
+    const { isOperator } = req.scope;
     const allFarms = s.farmsForOperator.all();
     // Table rows honour the players[]/farms[] query params (same shared filter as
     // resources/actions/timing) AND player scope. The server_summary below stays
     // global for operators (server-wide health) but is scoped to the player's own
     // farms for player-scoped requests — a player shouldn't see fleet-wide counts.
     const filteredIds = new Set(resolveFilteredFarmIds(db, req));
-    const summaryIds = req.scope.isOperator ? null : filteredIds;
-    const d = loadHomeData(s, computeForFarms, allFarms, now, requestTimeZone(req));
+    const summaryIds = isOperator ? null : filteredIds;
+    const d = loadHomeData(s, computeForFarms, allFarms, now, isOperator);
 
     const allFarmRows = allFarms.map((f) => makeFarmRow(d, f));
     const allRows = allFarmRows.flatMap((base) => expandCharacters(s, d, base));
@@ -457,7 +529,13 @@ function buildOverviewRouter(db) {
       mainTab,
       statusCountsOf: statusCounts(allFarmRows, allRows, summaryIds),
     });
-    res.json({ server_summary, farm_rows, tab_summary: filterTabs(req, allTabs) });
+    res.json({
+      server_summary,
+      farm_rows,
+      tab_summary: filterTabs(req, allTabs),
+      // A player link's menu and Home follow the pages it shows (server/playerPages.js).
+      ...(isOperator ? { bot_groups: s.botGroups.all() } : { pages: req.scope.pages }),
+    });
   });
 
   return router;
@@ -465,10 +543,11 @@ function buildOverviewRouter(db) {
 
 module.exports = {
   buildOverviewRouter,
-  uptimePercent,
   visitSeconds,
-  visitMedians,
+  visitLengths,
+  sharedDeviceCounts,
   characterShares,
+  unsureFarms,
   characterTimes,
   statusTally,
   fleetCycles,

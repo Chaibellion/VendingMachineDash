@@ -2,7 +2,7 @@
  * Tabler Icons 2.47.0 by tabler - https://tabler.io (MIT licence)
  * License - https://github.com/tabler/tabler-icons/blob/master/LICENSE
  *
- * Only the icons the dashboard uses (docs/Code_Review.md step 4). To add one, copy its
+ * Only the icons the dashboard uses. To add one, copy its
  * ".ti-<name>:before" rule from https://tabler.io/icons (same version) into the list below.
  */
 @font-face {
@@ -28,6 +28,9 @@
 }
 .ti-bell:before {
   content: '\ea35';
+}
+.ti-calculator:before {
+  content: '\eb80';
 }
 .ti-chart-line:before {
   content: '\ea5c';
@@ -65,8 +68,11 @@
 .ti-lock:before {
   content: '\eae2';
 }
-.ti-plant-2:before {
-  content: '\ed7e';
+.ti-message-question:before {
+  content: '\f98b';
+}
+.ti-palette:before {
+  content: '\eb01';
 }
 .ti-plus:before {
   content: '\eb0b';

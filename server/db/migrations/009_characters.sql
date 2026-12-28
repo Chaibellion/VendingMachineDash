@@ -1,4 +1,4 @@
--- Two-character account split (see docs/TwoChar_Split_Plan.md).
+-- Two-character account split.
 --
 -- A merged account (one LDPlayer instance running two in-game characters via
 -- account_switch) keeps a SINGLE `farms` row; `characters` records the positions

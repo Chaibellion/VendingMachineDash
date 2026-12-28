@@ -46,7 +46,7 @@ $taskName = 'Dashboard'
 $node = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
 if (-not $node) { $node = Join-Path $env:ProgramFiles 'nodejs\node.exe' }
 if (-not (Test-Path $node)) { throw "Node.js not found at $node" }
-if (-not (Test-Path (Join-Path $RepoRoot '.env'))) { throw "No .env in $RepoRoot (runbook step 3)" }
+if (-not (Test-Path (Join-Path $RepoRoot '.env'))) { throw "No .env in $RepoRoot (run Install.cmd first)" }
 
 $logDir = Join-Path $RepoRoot 'logs'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null

@@ -39,6 +39,47 @@ function Assert-Admin {
     }
 }
 
+# Is this folder one that Windows cleans up by itself? Opening a .cmd from inside a ZIP unpacks it to
+# such a folder. Any user's counts: the administrator who says Yes can be someone else.
+function Test-TempFolder([string]$Folder) {
+    $path = $Folder.TrimEnd('\') + '\'
+    if ($path -match '\\AppData\\Local\\Temp\\' -or $path -match '^[a-z]:\\Windows\\(System)?Temp\\' -or $path -match '\\INetCache\\') { return $true }
+    foreach ($temp in @($env:TEMP, $env:TMP)) {
+        if ($temp -and $path.StartsWith($temp.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
+# What to tell someone who runs VendingDash from a temporary folder, or $null when the folder is fine.
+function Get-FolderProblem([string]$Folder = $script:Root) {
+    if (-not (Test-TempFolder $Folder)) { return $null }
+    if (Test-Path (Join-Path $Folder 'data\vendingdash.sqlite')) {
+        return @"
+VendingDash is in a temporary folder, which Windows empties by itself:
+$Folder
+
+Your data is still there. To keep it:
+1. Double-click Uninstall.cmd in that folder. It only stops VendingDash.
+2. Copy the whole folder to C:\ and name it VendingMachineDash.
+3. Double-click Install.cmd in C:\VendingMachineDash.
+"@
+    }
+    return @"
+VendingDash can't be installed from inside the ZIP or from a temporary folder: Windows empties it by itself, and your settings and data would be lost.
+
+1. Right-click the ZIP and choose "Extract All...". Type C:\ as the place.
+2. Open the new folder on C:\ and double-click Install.cmd there.
+
+Nothing was installed.
+"@
+}
+
+# Ends the script with that message as plain text, easier to read than a thrown error.
+function Assert-InstallFolder {
+    $problem = Get-FolderProblem
+    if ($problem) { Write-Host $problem -ForegroundColor Red; exit 1 }
+}
+
 function Confirm-Yes([string]$Question, [bool]$Default = $true) {
     if ($script:Unattended) { return $Default }
     $hint = if ($Default) { '[Y/n]' } else { '[y/N]' }
@@ -51,7 +92,7 @@ function Confirm-Yes([string]$Question, [bool]$Default = $true) {
 function Find-VrbotDirs {
     $found = @()
     if ($env:APPDATA) { $found += Join-Path $env:APPDATA 'VRBot' }
-    $found += Get-ChildItem 'C:\Users\*\AppData\Roaming\VRBot' -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+    $found += Get-ChildItem "$env:SystemDrive\Users\*\AppData\Roaming\VRBot" -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
     return @($found | Where-Object { Test-Path (Join-Path $_ 'settings.json') } | Select-Object -Unique)
 }
 
@@ -158,6 +199,28 @@ function Set-EnvValue([string]$Key, [string]$Value) {
 function Protect-EnvFile {
     $p = Get-EnvPath
     & icacls.exe $p /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' | Out-Null
+}
+
+# The tasks run these files as SYSTEM, so only administrators and SYSTEM may change them: a folder on
+# C:\ is otherwise open to every program on the PC. Everyone can still read it, except backups\, which
+# holds copies of .env. *S-1-3-4 (owner rights) keeps whoever unzipped the folder from undoing this.
+function Protect-InstallFolder {
+    $parent = Split-Path $script:Root -Parent
+    $shared = (Split-Path $script:Root -Leaf) -in 'Desktop', 'Documents', 'Downloads'
+    if ($shared -or -not $parent -or (Split-Path $parent -Leaf) -eq 'Users') {
+        Write-Warn "$script:Root isn't VendingDash's own folder, so it stays open for other programs to change."
+        return
+    }
+    $full = '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F'
+    $owner = '*S-1-3-4:(OI)(CI)RX'
+    $users = '*S-1-5-32-545:(OI)(CI)RX'
+    $backups = Join-Path $script:Root 'backups'
+    New-Item -ItemType Directory -Force -Path $backups | Out-Null
+    & icacls.exe $backups /inheritance:r /grant:r $full $owner | Out-Null
+    $locked = $LASTEXITCODE -eq 0
+    & icacls.exe $script:Root /reset | Out-Null # drops rights granted by hand on this folder
+    & icacls.exe $script:Root /inheritance:r /grant:r $full $users $owner | Out-Null
+    if (-not $locked -or $LASTEXITCODE) { Write-Warn "Windows couldn't lock ${script:Root}: other programs on this PC can change it." }
 }
 
 function New-Secret {

@@ -1,13 +1,13 @@
 'use strict';
 
-// Reads Vending Machine's Build, Research and Training rows for POST /ingest/progress
-// (docs/Progress_Plan.md §2.1). Read-only towards Vending Machine:
+// Reads Vending Machine's Build, Research and Training rows for POST
+// /ingest/progress. Read-only towards Vending Machine:
 //
 //   1. vrbot.db is copied to data\vrbot-snapshot.db, and only the copy is opened, so the
 //      bot's own file is never locked. The copy is integrity-checked; a copy caught
 //      mid-write is retried once, then left for the next run.
-//   2. Only the three tables below are read, and only the columns listed. Never
-//      CharacterProfiles (it holds game IDs) or any other table.
+//   2. Only the tables below are read, and only the columns listed. CharacterProfiles gives each
+//      character's in-game ID and name, which tell characters apart.
 //   3. Only rows checked since the last run are sent (state.progress.since); once a day
 //      every row is sent again, so a missed push heals itself. The dashboard ignores rows
 //      it already has.
@@ -18,6 +18,11 @@ const path = require('path');
 const Database = require('better-sqlite3');
 
 const TABLES = {
+  characters: {
+    table: 'CharacterProfiles',
+    columns: ['Character', 'Name', 'GameId', 'ReadAtUtc'],
+    time: 'ReadAtUtc',
+  },
   build: {
     table: 'BuildStatuses',
     columns: [
@@ -111,14 +116,14 @@ function readRows(snapshotPath, since = {}, full = false) {
   try {
     const out = {};
     const newest = {};
-    for (const [kind, { table, columns }] of Object.entries(TABLES)) {
+    for (const [kind, { table, columns, time = 'CheckedAtUtc' }] of Object.entries(TABLES)) {
       const have = new Set(
         db
           .prepare(`SELECT name FROM pragma_table_info(?)`)
           .all(table)
           .map((c) => c.name),
       );
-      if (have.size === 0) {
+      if (!have.has(time)) {
         out[kind] = [];
         continue; // table missing in this bot version
       }
@@ -130,12 +135,9 @@ function readRows(snapshotPath, since = {}, full = false) {
       // Training rows not visited yet have no CheckedAtUtc: always sent (a handful; the
       // dashboard skips them while nothing changes).
       out[kind] = cursor
-        ? db
-            .prepare(`SELECT ${cols} FROM "${table}" WHERE "CheckedAtUtc" > ? OR "CheckedAtUtc" IS NULL`)
-            .all(cursor)
+        ? db.prepare(`SELECT ${cols} FROM "${table}" WHERE "${time}" > ? OR "${time}" IS NULL`).all(cursor)
         : db.prepare(`SELECT ${cols} FROM "${table}"`).all();
-      newest[kind] =
-        db.prepare(`SELECT MAX("CheckedAtUtc") AS m FROM "${table}"`).get().m ?? since[kind] ?? null;
+      newest[kind] = db.prepare(`SELECT MAX("${time}") AS m FROM "${table}"`).get().m ?? since[kind] ?? null;
     }
     return { rows: out, newest };
   } finally {

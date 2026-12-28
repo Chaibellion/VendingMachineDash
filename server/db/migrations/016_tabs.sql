@@ -1,4 +1,4 @@
--- Vending Machine's tabs (docs/Tab_Cycle_Plan.md §3.2), for the Home tab cycle card.
+-- Vending Machine's tabs, for the Home tab cycle card.
 --
 -- farms.tab is the bot tab the farm's instance farms in (settings.json Instances[].Tab, empty
 -- = the main tab), sent by the shipper's /ingest/profile push. farms.tab_since is when the

@@ -12,7 +12,8 @@
 //   3. POST /ingest/progress Build / Research / Training rows checked since the last run,
 //                            from a copy of the bot's database (shipper/progress.js). A
 //                            failure here is reported but doesn't fail the run: the log
-//                            lines are already sent, and the next run tries again.
+//                            lines are already sent, and the next run tries again. A broken
+//                            connection is tried again in the same run (shipper/retry.js).
 // Settings come from the repo's .env: INGEST_TOKEN, PORT, VRBOT_DIR (Vending Machine's
 // data folder; the task runs as SYSTEM, whose own AppData is elsewhere), and on the first run
 // only SHIPPER_HISTORY_DAYS (how many days of old logs to import; unset = today only).
@@ -27,17 +28,16 @@ const { buildAccounts, buildTabs } = require('./profile');
 const { pendingFiles, readCompleteLines } = require('./logTail');
 const { buildProgress } = require('./progress');
 const { readRally } = require('./rally');
+const { withRetry, errorText } = require('./retry');
+const { maskEmails } = require('../server/maskEmails');
 
 const ROOT = path.join(__dirname, '..');
 require('dotenv').config({ path: path.join(ROOT, '.env'), quiet: true });
 
-const SERVER_ID = 'main'; // the server row created by `npm run seed`
+const SERVER_ID = 'main'; // the server row created by migration 024
 const BATCH = 2000;
 const DATA_DIR = path.join(ROOT, 'data');
 const STATE_FILE = path.join(DATA_DIR, 'shipper-state.json');
-const EMAIL_RE = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
-
-const maskEmails = (text) => text.replace(EMAIL_RE, '<email>');
 
 function config(env = process.env) {
   const vrbotDir = env.VRBOT_DIR || (env.APPDATA ? path.join(env.APPDATA, 'VRBot') : null);
@@ -62,18 +62,27 @@ function* logBatches(lines, older, size = BATCH) {
   }
 }
 
-function readState() {
+// null = no saved place, a new install. A file that is there but can't be read stops the run:
+// starting over would send today's lines a second time.
+function readState(file = STATE_FILE) {
+  let text;
   try {
-    return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    text = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  try {
+    return JSON.parse(text);
   } catch {
-    return null;
+    throw new Error(`${file} is damaged; see Troubleshooting`);
   }
 }
 
 function writeState(state) {
   fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
   const tmp = `${STATE_FILE}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(state));
+  fs.writeFileSync(tmp, JSON.stringify(state), { flush: true }); // on disk before it replaces the old one
   fs.renameSync(tmp, STATE_FILE);
 }
 
@@ -130,17 +139,21 @@ async function run(cfg = config(), { dryRun = false } = {}) {
   let sent = 0;
   if (firstImport) save({ importing: true });
   for (const [n, p] of pending.entries()) {
-    const { lines } = readCompleteLines(p.path, p.offset);
+    const { lines, start } = readCompleteLines(p.path, p.offset);
+    let from = start;
     for (const { chunk, more } of logBatches(lines, n < pending.length - 1)) {
       if (!dryRun) {
         await post(cfg, '/ingest/logs', {
           lines: chunk.map((l) => maskEmails(l.text)),
+          // Where these lines begin, so the dashboard knows ones it has already stored.
+          position: { file: p.file, from },
           catching_up: more,
           ...(firstImport ? { first_import: true } : {}),
         });
       }
       if (!more) alertsChecked = true;
       save({ file: p.file, offset: chunk.at(-1).next });
+      from = chunk.at(-1).next;
       sent += chunk.length;
     }
     if (!lines.length && (!state || state.file !== p.file)) save({ file: p.file, offset: p.offset });
@@ -159,11 +172,17 @@ async function run(cfg = config(), { dryRun = false } = {}) {
       kb: Math.round(JSON.stringify(b).length / 1024),
     };
     if (!dryRun) {
-      progress.answer = await post(cfg, '/ingest/progress', b);
+      progress.answer = await withRetry(
+        () => post(cfg, '/ingest/progress', b),
+        (err, wait) =>
+          console.log(
+            `${new Date().toISOString()} progress: ${errorText(err)}, trying again in ${wait / 1000} s`,
+          ),
+      );
       save({ progress: built.next });
     }
   } catch (err) {
-    progress = { error: err.message };
+    progress = { error: errorText(err) };
   }
 
   return {
@@ -196,9 +215,9 @@ if (require.main === module) {
       ),
     )
     .catch((err) => {
-      console.log(`${started} FAILED: ${err.message}`);
+      console.log(`${started} FAILED: ${errorText(err)}`);
       process.exitCode = 1;
     });
 }
 
-module.exports = { run, config, logBatches, maskEmails, progressSummary };
+module.exports = { run, readState, config, logBatches, maskEmails, progressSummary };

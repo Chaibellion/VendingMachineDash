@@ -1,42 +1,16 @@
 'use strict';
 
-const { characterLabel } = require('./characters');
+const { characterFields } = require('./characters');
 const express = require('express');
 const { resolveFilteredFarmIds } = require('./scope');
 const { taxRateForChLevel, applyTax } = require('./taxRates');
-const { FARM_CH_SQL, CHARACTER_CH_SQL } = require('./chLevel');
+const { FARM_CH_READ_SQL, FARM_CH_SQL, CHARACTER_CH_SQL } = require('./chLevel');
+const { tribeFields } = require('./tribe');
+const { DAY_MS, PERIODS_MS, RANGE_MS } = require('./ranges');
 
 const RESOURCES = ['food', 'wood', 'stone', 'gold'];
-const DAY_MS = 24 * 60 * 60 * 1000;
-const PERIODS_MS = {
-  '24h': DAY_MS,
-  '48h': 2 * DAY_MS,
-  '7d': 7 * DAY_MS,
-  '30d': 30 * DAY_MS,
-  '90d': 90 * DAY_MS,
-};
-// Chart history ranges. `all` = the full retained span.
-const RANGE_MS = {
-  '24h': DAY_MS,
-  '48h': 2 * DAY_MS,
-  '7d': 7 * DAY_MS,
-  '30d': 30 * DAY_MS,
-  '90d': 90 * DAY_MS,
-  all: null,
-};
+const SPARSE_COUNTS_REACH = 2; // periodRate
 const SERIES_TARGET_BUCKETS = 120;
-
-// docs/reference/BotDaddy_Findings.md §3 (the previous bot) claims the "farm whatever's lowest" fallback gather
-// entry has a fixed id (a656c414-2263-4f9c-b840-82e2f6ebd837) constant across
-// every account. The actual captured accounts.json (server/ingest/__fixtures__)
-// shows a *different* id for that same entry — the doc's specific UUID doesn't
-// match direct observation, so this identifies the fallback by config shape
-// instead (no "marches" key), which is what's actually distinctive about it.
-function isFallbackGatherConfig(configJson) {
-  if (!configJson) return false;
-  const config = JSON.parse(configJson);
-  return config.marches === undefined;
-}
 
 // --- Prepared statements ------------------------------------------------------------------
 
@@ -51,13 +25,13 @@ function farmStatements(db) {
     earliestSnapshotEver: db.prepare(
       `SELECT ts, food, wood, stone, gold FROM resource_snapshots WHERE farm_id = ? ORDER BY ts ASC LIMIT 1`,
     ),
+    previousSnapshot: db.prepare(
+      `SELECT ts, food, wood, stone, gold FROM resource_snapshots WHERE farm_id = ? ORDER BY ts DESC LIMIT 1 OFFSET 1`,
+    ),
     farmInfo: db.prepare(`
-    SELECT f.id, f.name, ${FARM_CH_SQL} AS ch_level, f.player_id, p.name as owner_name
+    SELECT f.id, f.name, ${FARM_CH_SQL} AS ch_level, ${FARM_CH_READ_SQL} AS ch_read, f.tribe, f.tribe_at, f.tribe_manual, f.player_id, p.name as owner_name
     FROM farms f LEFT JOIN players p ON p.id = f.player_id WHERE f.id = ?
   `),
-    gatherActions: db.prepare(
-      `SELECT source_action_id, config_json FROM farm_actions WHERE farm_id = ? AND action_key = 'gather'`,
-    ),
     botGathering: db.prepare(`SELECT gathering_json FROM farms WHERE id = ?`),
     gatherOn: db.prepare(
       `SELECT MAX(enabled) AS on_ FROM farm_actions WHERE farm_id = ? AND action_key = 'gather'`,
@@ -67,17 +41,19 @@ function farmStatements(db) {
 
 function characterStatements(db) {
   return {
-    // Two-character split: merged accounts report per character. A farm with no
-    // characters rows (the common case) stays a single account-level row.
+    // One row per character. A farm with no characters yet stays a single account-level row.
     charactersForFarm: db.prepare(
       // CH level: Build check, else Resource Count, else the manual entry (chLevel.js).
-      `SELECT c.id, c.position, c.name, ${CHARACTER_CH_SQL} AS ch_level FROM active_characters c WHERE c.farm_id = ? ORDER BY c.position`,
+      `SELECT c.id, c.position, c.name, c.game_id, c.new_since, ${CHARACTER_CH_SQL} AS ch_level, c.tribe, c.tribe_at, c.tribe_manual FROM active_characters c WHERE c.farm_id = ? ORDER BY c.position`,
     ),
     charLatestSnapshot: db.prepare(
       `SELECT ts, food, wood, stone, gold FROM resource_snapshots WHERE farm_id = ? AND character_id = ? ORDER BY ts DESC LIMIT 1`,
     ),
     charEarliestSnapshotSince: db.prepare(
       `SELECT ts, food, wood, stone, gold FROM resource_snapshots WHERE farm_id = ? AND character_id = ? AND ts >= ? ORDER BY ts ASC LIMIT 1`,
+    ),
+    charPreviousSnapshot: db.prepare(
+      `SELECT ts, food, wood, stone, gold FROM resource_snapshots WHERE farm_id = ? AND character_id = ? ORDER BY ts DESC LIMIT 1 OFFSET 1`,
     ),
     charEarliestSnapshotEver: db.prepare(
       `SELECT ts, food, wood, stone, gold FROM resource_snapshots WHERE farm_id = ? AND character_id = ? ORDER BY ts ASC LIMIT 1`,
@@ -87,19 +63,20 @@ function characterStatements(db) {
 
 // --- Chart series -------------------------------------------------------------------------
 
-// The snapshots behind the chart. Merged accounts plot per character: each character is its
-// own series entity, so a farm's two characters are summed separately instead of blending
-// into one snapshot.
+// The snapshots behind the chart, per character, so a farm's characters are summed instead of
+// blending into one. A retired character's are left out: its last one would count for ever.
 function seriesRows(db, s, farmIds, now) {
   const placeholders = farmIds.map(() => '?').join(',');
-  const mergedIds = new Set();
-  for (const farmId of farmIds) if (s.charactersForFarm.all(farmId).length) mergedIds.add(farmId);
+  const shown = new Map(farmIds.map((id) => [id, new Set(s.charactersForFarm.all(id).map((c) => c.id))]));
   return db
     .prepare(
       `SELECT farm_id, character_id, ts, food, wood, stone, gold FROM resource_snapshots WHERE farm_id IN (${placeholders}) AND ts <= ? ORDER BY ts ASC`,
     )
     .all(...farmIds, now)
-    .filter((row) => (mergedIds.has(row.farm_id) ? row.character_id != null : row.character_id == null));
+    .filter((row) => {
+      const characters = shown.get(row.farm_id);
+      return characters.size ? characters.has(row.character_id) : row.character_id == null;
+    });
 }
 
 // A coherent fleet total over time is NOT the sum of snapshots that happen to
@@ -160,22 +137,31 @@ function rateBetween(latest, earliest) {
   return rates;
 }
 
+// The bot counts a character's resources about once every 27 hours, so a short period often holds
+// one count or none. Then the last two counts stand in, as long as neither the gap between them
+// nor the newest one's age is over twice the period: it is still a rate per day, of about that period.
+function periodRate(latest, earliest, previous, periodMs, now) {
+  if (latest && earliest && earliest.ts < latest.ts) return rateBetween(latest, earliest);
+  const closeEnough =
+    latest &&
+    previous &&
+    latest.ts - previous.ts <= SPARSE_COUNTS_REACH * periodMs &&
+    now - latest.ts <= SPARSE_COUNTS_REACH * periodMs;
+  return rateBetween(latest, closeEnough ? previous : null);
+}
+
 function rateForPeriod(s, farmId, periodMs, now) {
   const latest = s.latestSnapshot.get(farmId);
-  const earliest =
-    periodMs === null
-      ? s.earliestSnapshotEver.get(farmId)
-      : s.earliestSnapshotSince.get(farmId, now - periodMs);
-  return rateBetween(latest, earliest);
+  if (periodMs === null) return rateBetween(latest, s.earliestSnapshotEver.get(farmId));
+  const earliest = s.earliestSnapshotSince.get(farmId, now - periodMs);
+  return periodRate(latest, earliest, s.previousSnapshot.get(farmId), periodMs, now);
 }
 
 function rateForCharacter(s, farmId, characterId, periodMs, now) {
   const latest = s.charLatestSnapshot.get(farmId, characterId);
-  const earliest =
-    periodMs === null
-      ? s.charEarliestSnapshotEver.get(farmId, characterId)
-      : s.charEarliestSnapshotSince.get(farmId, characterId, now - periodMs);
-  return rateBetween(latest, earliest);
+  if (periodMs === null) return rateBetween(latest, s.charEarliestSnapshotEver.get(farmId, characterId));
+  const earliest = s.charEarliestSnapshotSince.get(farmId, characterId, now - periodMs);
+  return periodRate(latest, earliest, s.charPreviousSnapshot.get(farmId, characterId), periodMs, now);
 }
 
 // Every period's rate (PERIODS_MS, then `all`), from a function of the period length.
@@ -197,33 +183,12 @@ function describeBotGathering(g) {
   return `${g.mode}${g.no_gold ? ', no gold' : ''}`;
 }
 
-// The previous bot's gather actions (still in older profile data), in plain words ("3× Food, rest: lowest"); null with none.
-function describeGatherActions(rows) {
-  if (rows.length === 0) return null;
-  const fallback = rows.find((r) => isFallbackGatherConfig(r.config_json));
-  const primary = rows.find((r) => !isFallbackGatherConfig(r.config_json)) || rows[0];
-  const config = primary.config_json ? JSON.parse(primary.config_json) : {};
-  let primaryLabel;
-  if (config.farm_lowest) {
-    primaryLabel = 'lowest';
-  } else {
-    const resource = RESOURCES.find((r) => config[r] === true);
-    primaryLabel = resource ? resource[0].toUpperCase() + resource.slice(1) : 'unknown';
-  }
-  const marchesPrefix = config.marches ? `${config.marches}× ` : '';
-  return fallback ? `${marchesPrefix}${primaryLabel}, rest: lowest` : `${marchesPrefix}${primaryLabel}`;
-}
-
 // Null when the bot hasn't sent its setting (older shipper).
-function vendingGathering(s, farmId) {
+function gatheringSummary(s, farmId) {
   const row = s.botGathering.get(farmId);
   if (!row || !row.gathering_json) return null;
   if (s.gatherOn.get(farmId).on_ === 0) return 'Gather off';
   return describeBotGathering(JSON.parse(row.gathering_json));
-}
-
-function gatheringSummary(s, farmId) {
-  return vendingGathering(s, farmId) || describeGatherActions(s.gatherActions.all(farmId));
 }
 
 // --- Totals and rows ----------------------------------------------------------------------
@@ -292,11 +257,13 @@ function pushFarmRows(s, acc, f) {
     name: info.name,
     owner_name: info.owner_name,
     ch_level: info.ch_level,
+    ...tribeFields(info),
   };
   const gathering = gatheringSummary(s, farmId);
   acc.farmRows.push({ ...shared, totals: f.totals, daily_rates: f.dailyRates, gathering_summary: gathering });
   acc.afterTaxRows.push({
     ...shared,
+    ch_editable: info.ch_read === null,
     tax_rate: taxRateForChLevel(info.ch_level),
     after_tax: afterTax(info.ch_level, f.totals),
   });
@@ -311,14 +278,10 @@ function pushCharacterRows(s, acc, f, now) {
     const shared = {
       farm_id: farmId,
       row_key: `${farmId}:${c.id}`,
-      is_character: true,
-      character_id: c.id,
-      character_position: c.position,
-      character_name: c.name,
-      character_count: chars.length,
-      name: characterLabel(c, info.name),
+      ...characterFields(c, chars, info.name, now),
       owner_name: info.owner_name,
       ch_level: charChLevel,
+      ...tribeFields(c), // its own only, as on Home
     };
     const gathering = gatheringSummary(s, farmId);
     acc.farmRows.push({
@@ -329,6 +292,7 @@ function pushCharacterRows(s, acc, f, now) {
     });
     acc.afterTaxRows.push({
       ...shared,
+      ch_editable: c.ch_level === null && info.ch_read === null, // else a typed level would change nothing
       tax_rate: taxRateForChLevel(charChLevel),
       after_tax: afterTax(charChLevel, charTotals),
     });
@@ -391,6 +355,6 @@ module.exports = {
   buildResourcesRouter,
   bucketSeries,
   rateBetween,
+  periodRate,
   describeBotGathering,
-  describeGatherActions,
 };

@@ -1,4 +1,4 @@
--- Auto Rally (docs/Auto_Rally_Plan.md): what the bot's rally routine did, line by line, and the
+-- Auto Rally: what the bot's rally routine did, line by line, and the
 -- bot's own rally.json state.
 --
 -- rally_events: one row per rally log line worth keeping (server/ingest/vending/rally.js).

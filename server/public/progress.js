@@ -1,7 +1,7 @@
 'use strict';
 
-// Progress page: where every character is up to in building, research and training
-// (docs/Progress_Plan.md §5). Data from GET /api/progress (list + summary) and
+// Progress page: where every character is up to in building, research and
+// training. Data from GET /api/progress (list + summary) and
 // /api/progress/row/<row key> (detail panel). Loaded after app.js and pages.js.
 (function () {
   const fd = window.fd;
@@ -12,14 +12,18 @@
   const TABS = ['build', 'research', 'training'];
   const state = {
     data: null,
-    tab: TABS.includes(localStorage.getItem(TAB_KEY)) ? localStorage.getItem(TAB_KEY) : 'build',
-    opts: Object.assign(
-      { hideFinished: false, sortByLevel: false, blockedOnly: false, showOff: false },
-      JSON.parse(localStorage.getItem(OPTS_KEY) || '{}'),
-    ),
+    tab: TABS.find((t) => t === fd.readText(TAB_KEY)) ?? 'build',
+    opts: savedOpts(),
     openRow: null,
-    card: null, // a clicked summary card: 'needyou' (all three tables), 'idle' or 'goal'; click again to clear
+    card: null, // a clicked summary card: 'needyou' (all three tables), 'waiting', 'blocked' or 'goal'; click again to clear
   };
+
+  // The option chips as this browser last had them; anything damaged counts as off.
+  function savedOpts() {
+    const saved = fd.readStored(OPTS_KEY) || {};
+    const names = ['hideFinished', 'sortByLevel', 'blockedOnly', 'showOff'];
+    return Object.fromEntries(names.map((k) => [k, saved[k] === true]));
+  }
 
   /* ---------------- formatting ---------------- */
   function fmtSpan(ms) {
@@ -34,7 +38,7 @@
   function fmtAgo(ts) {
     if (ts === null || ts === undefined) return '—';
     const ms = Date.now() - ts;
-    return ms < 48 * 3600000 ? fd.fmtMinAgo(ts) : Math.floor(ms / 86400000) + 'd ago';
+    return ms < 48 * 3600000 ? fd.fmtMinAgo(ts) : Math.floor(ms / fd.DAY_MS) + 'd ago';
   }
   const dash = '<span class="dash">—</span>';
   const fmtK = (n) => fd.fmtShort(n).replace(/\.0(?=[km]$)/, ''); // "200.0k" -> "200k"
@@ -101,7 +105,7 @@
   }
   function farmCell(row) {
     // Like fd.farmLabel, plus data-row: clicking the name opens the detail panel.
-    return `<div class="farm-name" data-row="${esc(row.row_key)}" role="button" tabindex="0">${esc(row.name)}${row.character_count > 1 ? fd.TWO_CHAR_BADGE : ''}</div>${row.owner_name ? `<div class="farm-owner">${esc(row.owner_name)}</div>` : ''}`;
+    return `<div class="farm-name" data-row="${esc(row.row_key)}" role="button" tabindex="0">${esc(row.name)}${fd.charBadge(row.character_count)}</div>${row.owner_name ? `<div class="farm-owner">${esc(row.owner_name)}</div>` : ''}`;
   }
   const checkedCell = (t) => `<span class="${t.stale ? 'pg-stale' : ''}">${fmtAgo(t.checked_at)}</span>`;
   const LEVEL_RANK = { alert: 0, warning: 1, info: 2, good: 3 };
@@ -156,6 +160,45 @@
     return `<div class="pg-dcard"><div class="pg-dcard-h">Builder ${i + 1}</div>${rows.map(([l, v]) => kv(l, v)).join('')}</div>`;
   }
 
+  // Time to the next CH level or the goal (chForecast in server/api/chLevelTimes.js).
+  function chTimeText({ days, basis }) {
+    if (basis === 'done') return '<span class="pg-good">Done</span>';
+    if (basis === 'over')
+      return '<span class="dash" title="Already longer on this level than most, so no guess">Over average</span>';
+    if (days === null) {
+      const why = { no_goal: 'No target set', few_level_ups: 'Too few level-ups seen yet for an average' };
+      return `<span class="dash" title="${why[basis]}">—</span>`;
+    }
+    if (basis === 'upgrading')
+      return `<span title="The Chief's Hall is being upgraded: this is its real time left">${days > 0 ? fmtSpan(days * fd.DAY_MS) : 'Ready'}</span>`;
+    return `<span title="From the average time other characters took">~${days < 1 ? '<1' : Math.round(days)} d</span>`;
+  }
+
+  // "Days per CH level": what the estimates are based on. Operator only: the server sends it to nobody else.
+  function renderChTimes() {
+    const times = state.data.ch_level_times;
+    const card = document.getElementById('chTimesCard');
+    card.hidden = !times || state.tab !== 'build' || state.card === 'needyou';
+    if (card.hidden) return;
+    const here = (level) =>
+      state.data.rows.filter((r) => r.actions.build && r.build && r.build.city_level === level).length;
+    document.getElementById('chTimesSub').textContent = `last ${times.days} days, all farms`;
+    document.getElementById('chTimesBody').innerHTML = times.levels.length
+      ? times.levels
+          .map((l) => {
+            const few = `<span class="dash" title="Shown from ${times.min_level_ups} level-ups on">Too few yet</span>`;
+            const cells = [
+              `CH ${l.level} → ${l.level + 1}`,
+              l.average_days === null ? few : `${l.average_days.toFixed(1)} days`,
+              l.level_ups,
+              here(l.level),
+            ];
+            return `<div class="data-row">${cells.map((c) => `<div class="cell">${c}</div>`).join('')}</div>`;
+          })
+          .join('')
+      : '<span class="admin-empty">No CH levels recorded yet.</span>';
+  }
+
   const BUILD = {
     key: 'build',
     action: 'build',
@@ -168,10 +211,10 @@
       { key: 'b2', label: 'Builder 2', width: 290 },
       { key: 'blocker', label: 'Blocker', width: 250 },
       { key: 'pace', label: 'Level-up pace', width: 130 },
-      { key: 'eta', label: 'ETA', width: 90 },
+      { key: 'eta', label: 'Next level', width: 116 },
       { key: 'lastUp', label: 'Last level-up', width: 124 },
       { key: 'checked', label: 'Checked', width: 112 },
-      { key: 'profile', label: 'Profile', width: 180 },
+      ...(fd.isPlayerLink ? [] : [{ key: 'profile', label: 'Profile', width: 180 }]),
       { key: 'instance', label: '#', width: 60 },
     ],
     defaultVisible: ['ch', 'b1', 'b2', 'blocker', 'pace', 'eta', 'lastUp', 'checked'],
@@ -197,7 +240,7 @@
           return `${perWeek.toFixed(perWeek < 10 ? 1 : 0)} / wk${early}`;
         }
         case 'eta':
-          return etaText(b.eta, b.goal_reached);
+          return chTimeText(b.next_level);
         case 'lastUp':
           return b.last_level_up_at
             ? fmtAgo(b.last_level_up_at)
@@ -224,7 +267,7 @@
         case 'pace':
           return b ? (b.level_ups_per_day ?? -1) : -2;
         case 'eta':
-          return b ? (b.goal_reached ? -1 : b.eta && b.eta.days !== null ? b.eta.days : 99999) : 100000;
+          return b ? (b.next_level.days ?? 99999) : 100000;
         case 'lastUp':
           return b ? (b.last_level_up_at ?? -1) : -2;
         case 'checked':
@@ -239,11 +282,12 @@
       return `
         <div class="pg-dsec">
           ${kv("Chief's Hall", b.ch_target ? `${b.city_level ?? '—'} of ${b.ch_target}` : (b.city_level ?? '—'))}
-          ${kv('Build profile', esc(b.profile || 'default'))}
+          ${kv('Build profile', fd.isPlayerLink ? '' : esc(b.profile || 'default'))}
           ${kv('Main blocker', blockerPill(b.blocker))}
           ${kv('Level-up pace', b.level_ups_per_day === null || b.pace_days < MIN_PACE_DAYS ? historyNote : `${(b.level_ups_per_day * 7).toFixed(1)} levels a week${b.pace_early ? ' (early estimate)' : ''}`)}
           ${kv('Queue locked', b.blocker && b.blocker.code === 'locked' ? esc(b.blocker.detail || '') : '')}
-          ${kv('ETA', etaText(b.eta, b.goal_reached))}
+          ${kv('Next level', chTimeText(b.next_level))}
+          ${kv(b.ch_target ? `Goal (CH ${b.ch_target})` : 'Goal', chTimeText(b.goal))}
           ${kv('Requirements met for', b.requirements_met_for ? `CH ${b.requirements_met_for}` : '')}
           ${kv('Out of speedups since', b.speedups_out_since ? fmtAgo(b.speedups_out_since) : '')}
           ${kv('Last result', esc(b.result))}
@@ -301,7 +345,7 @@
       { key: 'levels7d', label: 'Levels this week', width: 140 },
       { key: 'path', label: 'Path to goal', width: 190 },
       { key: 'checked', label: 'Checked', width: 112 },
-      { key: 'profile', label: 'Profile', width: 150 },
+      ...(fd.isPlayerLink ? [] : [{ key: 'profile', label: 'Profile', width: 150 }]),
       { key: 'instance', label: '#', width: 60 },
     ],
     defaultVisible: ['goal', 'now', 'finishes', 'blocker', 'levels7d', 'path', 'checked', 'profile'],
@@ -363,7 +407,7 @@
       return `
         <div class="pg-dsec">
           ${kv('Goal', r.goal_key ? `${researchName(r.goal_key, r.goal_name)}${r.goal_index >= 0 ? ` (goal ${r.goal_index + 1} of ${r.goal_count})` : ''}` : 'No goal')}
-          ${kv('Research profile', esc(r.profile || 'default'))}
+          ${kv('Research profile', fd.isPlayerLink ? '' : esc(r.profile || 'default'))}
           ${kv('Now', nowCell(r))}
           ${kv('Finishes', finishesCell(r))}
           ${kv('Main blocker', blockerPill(r.blocker))}
@@ -538,15 +582,22 @@
   // The summary cards' filters (same rules as the counts on the cards).
   const isAlert = (r, tab) =>
     !!(r.actions[tab.action] && r[tab.key] && r[tab.key].blocker && r[tab.key].blocker.level === 'alert');
-  function isIdle(r, tab) {
+  // Idle for this reason: 'waiting' for the bot's next visit, or 'blocked' (progressCalc.js).
+  function isIdle(r, tab, reason) {
     const t = r[tab.key];
     if (!t || t.stale || !r.actions[tab.action]) return false;
-    if (tab.key === 'build') return t.idle_builders > 0;
-    if (tab.key === 'research') return !!t.idle;
-    return t.idle_troops > 0;
+    if (tab.key === 'build') return t.idle_builders[reason] > 0;
+    if (tab.key === 'research') return t.idle_reason === reason;
+    return t.idle_troops[reason] > 0;
   }
   const isGoal = (r, tab) => !!(r.actions[tab.action] && r[tab.key] && r[tab.key].goal_reached);
-  const CARD_FILTER = { needyou: isAlert, idle: isIdle, goal: isGoal };
+  const CARD_FILTER = {
+    needyou: isAlert,
+    waiting: (r, tab) => isIdle(r, tab, 'waiting'),
+    blocked: (r, tab) => isIdle(r, tab, 'blocked'),
+    goal: isGoal,
+  };
+  const CARD_NAMES = { waiting: 'Waiting for the bot', blocked: 'Blocked', goal: 'Reached goal' };
 
   function visibleRows(tab) {
     if (!state.data) return [];
@@ -582,7 +633,8 @@
   function tableFor(tab) {
     if (tables[tab.key]) return tables[tab.key];
     const id = (p) => document.getElementById(`${p}-${tab.key}`);
-    tables[tab.key] = fd.makeTable({
+    const table = fd.makeTable({
+      id: 'progress-' + tab.key,
       headerEl: id('pgHeaderRow'),
       bodyEl: id('pgBodyRows'),
       colsBtnEl: id('pgColsBtn'),
@@ -590,6 +642,7 @@
       colsListEl: id('pgColsList'),
       colsSelectAllEl: id('pgColsSelectAll'),
       colsDeselectAllEl: id('pgColsDeselectAll'),
+      colsResetEl: id('pgColsReset'),
       columns: tab.columns,
       defaultVisible: tab.defaultVisible,
       getData: () => visibleRows(tab).map((r) => Object.assign({ _status: rowStatus(r[tab.key]) }, r)),
@@ -597,10 +650,22 @@
       sortValueFn: (row, key) => tableSortValue(tab, row, key),
       rowStatusKey: '_status',
       defaultSort: 'instance',
+      onSort: (key, dir) => followSort(tab, key, dir),
     });
-    if (state.opts.sortByLevel && tab.levelSort) tables[tab.key].setSort(tab.levelSort, -1);
-    return tables[tab.key];
+    tables[tab.key] = table;
+    if (table.restoredSort) followSort(tab, table.restoredSort.key, table.restoredSort.dir);
+    else if (state.opts.sortByLevel && tab.levelSort) table.setSort(tab.levelSort, -1);
+    return table;
   }
+  // The table's own sort decides; the "Sort by level" chip only says whether it is that one. So
+  // the two can't disagree, also after a refresh.
+  function followSort(tab, key, dir) {
+    if (!tab.levelSort) return;
+    state.opts.sortByLevel = key === tab.levelSort && dir === -1;
+    fd.writeStored(OPTS_KEY, state.opts);
+    sortChip().classList.toggle('on', state.opts.sortByLevel);
+  }
+  const sortChip = () => document.querySelector('#pgOptions [data-opt="sortByLevel"]');
 
   /* ---------------- summary cards ---------------- */
   function renderSummary() {
@@ -617,6 +682,13 @@
     // Clickable cards filter the table; clicking the same card again clears it.
     const click = (id, tip) =>
       ` pg-click${state.card === id ? ' on' : ''}" data-card="${id}" title="${state.card === id ? 'Click again to show everything' : tip}`;
+    const idleCard = (reason, tip) =>
+      card(
+        CARD_NAMES[reason],
+        `${s[reason].builders}<span class="pg-unit"> builders</span>`,
+        `research ${s[reason].research} · barracks ${s[reason].troops}`,
+        click(reason, `${tip} Click to show only these characters (${TAB[state.tab].noun})`),
+      );
     document.getElementById('pgSummary').innerHTML = [
       card(
         'Need you',
@@ -624,11 +696,10 @@
         needSub,
         click('needyou', 'Show everything that needs you: build, research and training together'),
       ),
-      card(
-        'Idle right now',
-        `${s.idle.builders}<span class="pg-unit"> builders</span>`,
-        `research ${s.idle.research} · barracks ${s.idle.troops}`,
-        click('idle', `Show only characters with idle ${TAB[state.tab].noun}`),
+      idleCard('waiting', "Idle until the bot's next visit: finished, or not started yet."),
+      idleCard(
+        'blocked',
+        "Idle, and a visit alone won't fix it: not enough resources, a requirement, or a problem.",
       ),
       card(
         'Reached goal',
@@ -655,8 +726,7 @@
     });
     document.querySelectorAll('[data-section]').forEach((el) => el.classList.toggle('shown', all));
     document.getElementById('pgTitle').textContent = all ? 'Needs you' : tab.title;
-    const sortChip = document.querySelector('#pgOptions [data-opt="sortByLevel"]');
-    sortChip.hidden = !(!all && tab.levelSort);
+    sortChip().hidden = !(!all && tab.levelSort);
     document
       .querySelectorAll('#pgOptions .chip')
       .forEach((c) => c.classList.toggle('on', !!state.opts[c.dataset.opt]));
@@ -680,8 +750,10 @@
   function render() {
     const tab = TAB[state.tab];
     const all = state.card === 'needyou'; // all three tables on one page
+    tableFor(tab); // first: its saved sort sets the "Sort by level" chip
     renderSummary();
     renderControls(tab, all);
+    renderChTimes();
     if (all) renderAllTables();
     else renderOneTable(tab);
   }
@@ -691,7 +763,7 @@
     const shown = visibleRows(tab).length;
     const off = state.data.rows.filter((r) => !r.actions[tab.action]).length;
     const cardNote = state.card
-      ? ` · filtered by the ${state.card === 'idle' ? 'Idle right now' : 'Reached goal'} card (click it again to clear)`
+      ? ` · filtered by the ${CARD_NAMES[state.card]} card (click it again to clear)`
       : '';
     document.getElementById('pgCount').textContent =
       `${shown} character${shown === 1 ? '' : 's'} shown` +
@@ -699,10 +771,14 @@
       cardNote;
   }
 
-  async function load() {
-    state.data = await fd.api('/api/progress' + fd.filterQuery());
-    render();
-  }
+  fd.livePage(
+    'progress',
+    (get) => get('/api/progress' + fd.filterQuery()),
+    (data) => {
+      state.data = data;
+      render();
+    },
+  );
 
   /* ---------------- tabs and options ---------------- */
   document.getElementById('pgTabs').addEventListener('click', (e) => {
@@ -710,7 +786,7 @@
     if (!chip || !state.data) return;
     state.tab = chip.dataset.tab;
     if (state.card === 'needyou') state.card = null; // a tab click leaves the all-tables view
-    localStorage.setItem(TAB_KEY, state.tab);
+    fd.writeText(TAB_KEY, state.tab);
     closeDrawer();
     render();
   });
@@ -719,7 +795,7 @@
     if (!chip || !state.data) return;
     const k = chip.dataset.opt;
     state.opts[k] = !state.opts[k];
-    localStorage.setItem(OPTS_KEY, JSON.stringify(state.opts));
+    fd.writeStored(OPTS_KEY, state.opts);
     const tab = TAB[state.tab];
     if (k === 'sortByLevel' && tab.levelSort) {
       tableFor(tab).setSort(
@@ -794,10 +870,4 @@
       if (nameEl) openDrawer(nameEl.dataset.row, el.id.replace('pgBodyRows-', ''));
     }),
   );
-
-  fd.pageLoaders.progress = () =>
-    load().catch((err) => {
-      document.getElementById(`pgBodyRows-${state.tab}`).innerHTML =
-        `<p class="dash table-empty">Couldn't load progress: ${esc(err.message)}</p>`;
-    });
 })();

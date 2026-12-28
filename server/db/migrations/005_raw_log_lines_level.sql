@@ -1,5 +1,5 @@
 -- Lets the dashboard show a filtered warnings/errors feed straight from
--- BotDaddy's own log, without re-parsing every raw line on every request.
+-- the bot's own log, without re-parsing every raw line on every request.
 -- Populated by logProcessor.js as it processes each line; NULL for lines
 -- ingested before this migration (they won't retroactively appear).
 ALTER TABLE raw_log_lines ADD COLUMN level TEXT;

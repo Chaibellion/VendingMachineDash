@@ -1,14 +1,8 @@
 'use strict';
 
-// The dashboard's settings in one place (docs/Code_Review.md step 11): the game's rules the
-// dashboard relies on, and the time zone it falls back to. Change a rule here, not in a page.
-
-// --- Time zone ----------------------------------------------------------------------------
-
-// Each viewer sees "today" and every time in their own browser's time zone; the browser sends
-// it with each request (X-Time-Zone). This zone is only for a request without one, such as a
-// script. An IANA name (e.g. "Europe/London"); DEFAULT_TIME_ZONE in .env overrides it.
-const DEFAULT_TIME_ZONE = process.env.DEFAULT_TIME_ZONE || 'UTC';
+// The dashboard's settings in one place: the game's rules the
+// dashboard relies on. Change a rule here, not in a page. What an admin can change on the Bot & alerts
+// page is in dashboardSettings.js.
 
 // --- Game rules ---------------------------------------------------------------------------
 
@@ -37,12 +31,34 @@ const TAX_RATES_BY_CH_LEVEL = {
   30: 0.09,
 };
 
-// A farm below CH 16 is taxed at the CH 16 rate (owner, 2026-12-05).
+// A farm below CH 16 is taxed at the CH 16 rate.
 const LOWEST_TAXED_CH_LEVEL = 16;
 
+// --- Visits -------------------------------------------------------------------------------
+
+// Home's Uptime %, Success 12h and Success 24h (server/api/visitOutcome.js): a
+// finished visit is a success with at most this many failed actions, or when at least this share
+// of the actions that ran succeeded. Skipped actions don't count. The column tooltips
+// (public/app.js) and the user guide (Farm_Table.md) name these numbers too.
+const VISIT_FAILURES_ALLOWED = 1;
+const VISIT_SUCCESS_SHARE = 0.75;
+
+// Visits cut short because the bot was stopped or restarted aren't the farm's fault, so they are
+// left out. Every other cut-short visit (stuck, wrong IGG ID, played elsewhere, …) is not a success.
+const VISIT_REASONS_LEFT_OUT = ['bot_stopped', 'bot_restarted', 'session_ended'];
+
+// --- Actions ------------------------------------------------------------------------------
+
+// An action is listed as failing on Action Config once it failed this many times without working
+// in between (server/api/actionProblems.js). The user guide (Action_Config.md) names it too.
+const ACTION_FAILURES_SHOWN = 3;
+
 module.exports = {
-  DEFAULT_TIME_ZONE,
   CH_LEVEL_ENTRY,
   TAX_RATES_BY_CH_LEVEL,
   LOWEST_TAXED_CH_LEVEL,
+  VISIT_FAILURES_ALLOWED,
+  VISIT_SUCCESS_SHARE,
+  VISIT_REASONS_LEFT_OUT,
+  ACTION_FAILURES_SHOWN,
 };

@@ -1,4 +1,4 @@
--- One-off: turns the bot skipped before skipped turns were recognised (docs/Tab_Cycle_Plan.md §6)
+-- One-off: turns the bot skipped before skipped turns were recognised
 -- were stored as successful visits. The bot writes "<Farm>: Instance N: turn done" and, on the
 -- very next line, "<Farm>: skipped this turn (reason)". From now on the log reader marks such a
 -- visit aborted; this does the same for the visits already stored, using the raw log lines kept

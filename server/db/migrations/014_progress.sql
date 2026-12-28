@@ -1,4 +1,4 @@
--- Build, Research and Training progress from Vending Machine's own database (docs/Progress_Plan.md).
+-- Build, Research and Training progress from Vending Machine's own database.
 -- The shipper sends the bot's BuildStatuses, ResearchStatuses and TrainingOrders rows to
 -- POST /ingest/progress (server/ingest/progress.js). Rows are kept under the bot's own key,
 -- "<Farm>/<c>", and matched to a dashboard farm and character on the way in. After a farm
@@ -95,7 +95,7 @@ CREATE TABLE progress_profiles (
   PRIMARY KEY (kind, name)
 );
 
--- Research names and max levels, learned as the bot goes (owner, 7 Dec 2026).
+-- Research names and max levels, learned as the bot goes.
 CREATE TABLE research_names (
   key TEXT PRIMARY KEY,                   -- ia.food1
   name TEXT,                              -- Food Gathering I

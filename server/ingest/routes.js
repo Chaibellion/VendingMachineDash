@@ -4,15 +4,11 @@ const express = require('express');
 const { processVendingLines, learnedAliases } = require('./vending');
 const { buildAlertsEngine } = require('../api/alertsEngine');
 const { loadHiddenMatcher } = require('../api/hiddenPatterns');
-const { characterNames } = require('./vending/eventMapper');
+const { characterStore } = require('../characterStore');
 const { buildProgressIngest } = require('./progress');
-
-// How many characters a farm plays (docs/Characters.md): the bot's own setting when the
-// shipper sends it (`characters`: 1 or 2), else a "<first>+<second>" name means two.
-function characterCountOf(account) {
-  if (account.characters === 1 || account.characters === 2) return account.characters;
-  return characterNames(account.name) ? 2 : 1;
-}
+const { retireSupersededRecords } = require('./supersede');
+const { resentLines } = require('./resentLines');
+const { maskEmails } = require('../maskEmails');
 
 function hasNonEmptyConfig(action) {
   return (
@@ -21,7 +17,7 @@ function hasNonEmptyConfig(action) {
 }
 
 const PROFILE_KEYS = ['routine_profile', 'build_profile', 'research_profile'];
-const PROGRESS_LISTS = ['build', 'research', 'training'];
+const PROGRESS_LISTS = ['build', 'research', 'training', 'characters'];
 const BOT_SOURCE = 'bot'; // alerts.source of alerts read from the bot's log lines (vending/statements.js)
 const IMPORTED_READ_AFTER_MS = 60 * 60 * 1000;
 
@@ -72,24 +68,25 @@ function farmStatements(db) {
       active = excluded.active,
       updated_at = excluded.updated_at
   `),
-    // Which bot profiles the account uses (docs/Progress_Plan.md §2.1). Only set when the
+    // Which bot profiles the account uses. Only set when the
     // shipper sends them, so an older shipper leaves the stored values alone.
     setProfiles: db.prepare(
       `UPDATE farms SET routine_profile = ?, build_profile = ?, research_profile = ? WHERE id = ?`,
     ),
     setGathering: db.prepare(`UPDATE farms SET gathering_json = ? WHERE id = ?`),
-    // The bot tab (docs/Tab_Cycle_Plan.md §3.2). tab_since moves only when the tab changes, so
+    // The bot tab. tab_since moves only when the tab changes, so
     // a farm's visits before a move don't count towards its new tab. A farm first seen with a
     // tab gets tab_since = 0: its existing history already belongs to that tab.
     farmTab: db.prepare(`SELECT tab FROM farms WHERE id = ?`),
     setTab: db.prepare(`UPDATE farms SET tab = ?, tab_since = ? WHERE id = ?`),
+    setGroup: db.prepare(`UPDATE farms SET bot_group = ? WHERE id = ?`),
     upsertTab: db.prepare(`
     INSERT INTO bot_tabs (name, kind, workers, sort, updated_at) VALUES (@name, @kind, @workers, @sort, @updated_at)
     ON CONFLICT(name) DO UPDATE SET kind = excluded.kind, workers = excluded.workers, sort = excluded.sort,
       updated_at = excluded.updated_at
   `),
     dropStaleTabs: db.prepare(`DELETE FROM bot_tabs WHERE updated_at < ?`),
-    // rally.json (docs/Auto_Rally_Plan.md §3.5), one row per rally character.
+    // rally.json, one row per rally character.
     farmByName: db.prepare(`SELECT id FROM farms WHERE name = ? COLLATE NOCASE ORDER BY active DESC LIMIT 1`),
     upsertRallyState: db.prepare(`
     INSERT INTO rally_state (farm_id, character, refreshes, visited_at, message, infirmary_pct, infirmary_limit_pct, updated_at)
@@ -104,23 +101,6 @@ function farmStatements(db) {
 
 function accountDetailStatements(db) {
   return {
-    // A two-character farm gets one active `characters` row per position (1 = the bot's "/0",
-    // 2 = "/1"), named from "<first>+<second>" when the name says so (an existing name is kept
-    // otherwise). Creating them here shows both characters from the first profile push. A farm
-    // that drops back to one character has its rows switched off, not deleted, so their history
-    // stays. ON CONFLICT keeps this idempotent across the every-5-minute push.
-    upsertCharacter: db.prepare(`
-    INSERT INTO characters (farm_id, position, name, active, updated_at)
-    VALUES (@farm_id, @position, @name, 1, @updated_at)
-    ON CONFLICT(farm_id, position) DO UPDATE SET
-      name = COALESCE(excluded.name, characters.name),
-      active = 1,
-      updated_at = excluded.updated_at
-  `),
-    deactivateCharacters: db.prepare(
-      `UPDATE characters SET active = 0, updated_at = ? WHERE farm_id = ? AND active = 1`,
-    ),
-    setCharacterCount: db.prepare(`UPDATE farms SET character_count = ? WHERE id = ?`),
     upsertAction: db.prepare(`
     INSERT INTO farm_actions (farm_id, action_key, source_action_id, enabled, config_json, schedule_json, last_completed_at, server_id, updated_at)
     VALUES (@farm_id, @action_key, @source_action_id, @enabled, @config_json, @schedule_json, @last_completed_at, @server_id, @updated_at)
@@ -134,7 +114,7 @@ function accountDetailStatements(db) {
   `),
     latestSnapshotTs: db.prepare(`SELECT MAX(ts) as ts FROM resource_snapshots WHERE farm_id = ?`),
     insertSnapshot: db.prepare(
-      `INSERT INTO resource_snapshots (farm_id, server_id, ts, food, wood, stone, gold) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO resource_snapshots (farm_id, server_id, ts, food, wood, stone, gold, character_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     ),
   };
 }
@@ -168,24 +148,15 @@ function applyAccountSettings(p, account) {
       account.id,
     );
   }
+  // The bot's group; null clears it. An older shipper sends none and leaves it alone.
+  if ('group' in account) {
+    const group = typeof account.group === 'string' ? account.group.trim() : '';
+    p.s.setGroup.run(group || null, account.id);
+  }
   if (typeof account.tab === 'string' && account.tab.trim()) {
     const tab = account.tab.trim();
     const prev = p.s.farmTab.get(account.id);
     if (!prev || prev.tab !== tab) p.s.setTab.run(tab, prev && prev.tab ? p.now : 0, account.id);
-  }
-}
-
-function applyCharacters(p, account) {
-  const count = characterCountOf(account);
-  if (account.characters === 1 || account.characters === 2) p.s.setCharacterCount.run(count, account.id);
-  if (count !== 2) {
-    p.s.deactivateCharacters.run(p.now, account.id);
-    return;
-  }
-  const names = characterNames(account.name);
-  for (const position of [1, 2]) {
-    const name = names ? names[position - 1] : null;
-    p.s.upsertCharacter.run({ farm_id: account.id, position, name, updated_at: p.now });
   }
 }
 
@@ -224,6 +195,7 @@ function applyResources(p, account) {
     r.wood ?? null,
     r.stone ?? null,
     r.gold ?? null,
+    p.characters.characterFor(account.id, 0, p.now),
   );
 }
 
@@ -257,7 +229,7 @@ function applyRally(p, rally) {
       character: intOrNull(r.character) ?? 0,
       refreshes: intOrNull(r.refreshes),
       visited_at: Number.isFinite(r.visited_at) ? r.visited_at : null,
-      message: typeof r.message === 'string' ? r.message.slice(0, 500) : null,
+      message: typeof r.message === 'string' ? maskEmails(r.message).slice(0, 500) : null,
       infirmary_pct: intOrNull(r.infirmary_pct),
       infirmary_limit_pct: intOrNull(r.infirmary_limit_pct),
       updated_at: p.now,
@@ -265,17 +237,20 @@ function applyRally(p, rally) {
   }
 }
 
+// Returns the old farm records this push retired.
 function applyProfile(p, accounts, tabs, rally) {
   p.s.bumpLastIngest.run(p.now, p.server_id);
   for (const account of accounts) {
     upsertAccountFarm(p, account);
     applyAccountSettings(p, account);
-    applyCharacters(p, account);
+    p.characters.characterFor(account.id, 0, p.now); // every farm has at least one character
     applyActions(p, account);
     applyResources(p, account);
   }
+  const retired = retireSupersededRecords(p, accounts);
   if (Array.isArray(tabs)) applyTabs(p, tabs);
   if (Array.isArray(rally)) applyRally(p, rally);
+  return retired;
 }
 
 // --- Routes -------------------------------------------------------------------------------
@@ -289,18 +264,24 @@ function logsRoute(db, generateStateAlerts) {
     `UPDATE alerts SET acknowledged_at = ?
      WHERE server_id = ? AND source = '${BOT_SOURCE}' AND acknowledged_at IS NULL AND created_at < ?`,
   );
-  const insertAll = db.transaction((server_id, batch, now) => {
-    for (const line of batch) insertRawLine.run(server_id, line, now);
+  const resent = resentLines(db);
+  // Returns how many of the lines were stored already (their answer got lost).
+  const insertAll = db.transaction((server_id, batch, position, now) => {
+    const stored = resent.stored(server_id, position, batch);
+    for (const line of batch.slice(stored)) insertRawLine.run(server_id, line, now);
+    resent.remember(server_id, position, batch, now);
     bumpLastIngest.run(now, server_id);
+    return stored;
   });
 
   return (req, res) => {
-    const { server_id, lines, catching_up, first_import } = req.body || {};
+    const { server_id, lines, position, catching_up, first_import } = req.body || {};
     if (typeof server_id !== 'string' || !Array.isArray(lines)) {
       return res.status(400).json({ error: 'expected { server_id: string, lines: string[] }' });
     }
-    insertAll(server_id, lines, Date.now());
-    res.status(200).json({ received: lines.length });
+    const stored = insertAll(server_id, lines, position, Date.now());
+    if (stored) console.log(`${new Date().toISOString()} Skipped ${stored} log lines sent twice`);
+    res.status(200).json({ received: lines.length, already_stored: stored });
 
     // Process asynchronously — the response above doesn't wait on this. Errors here
     // are caught per-line inside processVendingLines, so one bad line can't wedge the
@@ -339,12 +320,22 @@ function profileRoute(db, generateStateAlerts) {
           'payload rejected: a credentials action still has a non-empty config — this should have been stripped by the shipper before sending',
       });
     }
-    const p = { db, s, server_id, now: Date.now(), isAutoHidden: loadHiddenMatcher(db) };
-    db.transaction(() => applyProfile(p, accounts, tabs, rally))();
+    const p = {
+      db,
+      s,
+      server_id,
+      now: Date.now(),
+      isAutoHidden: loadHiddenMatcher(db),
+      characters: characterStore(db),
+    };
+    const retired = db.transaction(() => applyProfile(p, accounts, tabs, rally))();
+    if (retired.length) console.log(`Hid ${retired.length} superseded farm record(s) on ${server_id}`);
     if (body.catching_up !== true) generateStateAlerts(server_id);
-    res
-      .status(200)
-      .json({ farms: accounts.length, tabs: Array.isArray(tabs) ? tabs.filter(validTab).length : 0 });
+    res.status(200).json({
+      farms: accounts.length,
+      tabs: Array.isArray(tabs) ? tabs.filter(validTab).length : 0,
+      superseded: retired,
+    });
   };
 }
 
@@ -356,7 +347,7 @@ function progressRoute(db) {
     if (!validProgressBody(body)) {
       return res.status(400).json({
         error:
-          'expected { server_id: string, build?: [...], research?: [...], training?: [...], profiles?: {...} }',
+          'expected { server_id: string, build?: [...], research?: [...], training?: [...], characters?: [...], profiles?: {...} }',
       });
     }
     res.status(200).json(progress.ingest(body.server_id, body));

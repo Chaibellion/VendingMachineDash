@@ -1,6 +1,6 @@
 'use strict';
 
-// The Auto Rally tab's log lines (docs/Auto_Rally_Plan.md §3): read into rally_events, with the
+// The Auto Rally tab's log lines: read into rally_events, with the
 // ones worth reading in the activity log also written to log_events.
 //
 // A rally visit is one long "rally" routine. Every 3–8 minutes it opens Tribe → War → Auto Rally,
@@ -11,12 +11,14 @@
 // This runs next to the normal handling of a line (entryHandlers.js), never instead of it: the
 // visit's own "rally "Success" — …" line is still an action result for the Performance page.
 
+const { maskEmails } = require('../../maskEmails');
+
 // "<Farm>/<c>: " in front of every rally line.
 const WHO = '^(.+?)\\/(\\d+): ';
 const re = (body) => new RegExp(`${WHO}${body}`);
 const num = (v) => (v === undefined ? null : Number(v));
 
-// Problem lines (§3.3): code -> how to spot it. The activity log shows the bot's own words.
+// Problem lines: code -> how to spot it. The activity log shows the bot's own words.
 const PROBLEMS = [
   { code: 'broken_rendering', re: re("MuMu on \\S+ isn't drawing the game's pictures") },
   { code: 'war_not_opened', re: re('Auto Rally: Tribe → War did not open$') },
@@ -146,7 +148,7 @@ function recordRally(b, rawId, serverId, ev, ts) {
     ev.preset,
     ev.own,
     ev.code,
-    ev.detail === null ? null : String(ev.detail).slice(0, 500),
+    ev.detail === null ? null : maskEmails(String(ev.detail)).slice(0, 500),
   );
   if (!changes) return null;
   const log = rallyLogEvent(ev);

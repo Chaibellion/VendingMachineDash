@@ -6,9 +6,10 @@ your browser, on your own PC.
 
 It only **reads** what Vending Machine writes (its settings, logs and database). It never changes the
 bot, never reads your account logins, and masks email addresses before anything leaves the bot's folder.
-Everything stays on your PC unless you choose to put it online.
+Everything stays on your PC unless you choose to put it online. Once a day it asks GitHub if there is a newer
+version; that sends nothing about you or your farms ([how to switch it off](docs/Updating.md)).
 
-Version 1.0.0-rc.2. What changed: [CHANGELOG.md](CHANGELOG.md).
+Version 1.0.0-rc.3. What changed: [CHANGELOG.md](CHANGELOG.md).
 
 ## What you need
 
@@ -20,10 +21,10 @@ The installer gets everything else (Node.js 26).
 
 ## Install
 
-**New here? Follow the [Setup guide](docs/Install.md)**: six simple steps from nothing to your dashboard.
+**New here? Follow the [install guide](docs/Install.md)**: five simple steps from nothing to your dashboard.
 
 In short: install Node.js (LTS) from nodejs.org, download this repo with **Code → Download ZIP**,
-unzip it to `C:\VendingMachineDash`, double-click **`Install.cmd`**, choose a password, and open
+extract it to `C:\VendingMachineDash`, double-click **`Install.cmd`**, choose a password, and open
 **http://localhost:3000**.
 
 ## Everyday use
@@ -34,8 +35,12 @@ unzip it to `C:\VendingMachineDash`, double-click **`Install.cmd`**, choose a pa
 | Update to a new version | Double-click **`Update.cmd`** ([docs/Updating.md](docs/Updating.md)) |
 | Go back after a bad update | Double-click **`Undo-Update.cmd`** |
 | Change or reset the password | Double-click **`Set-Password.cmd`** |
-| Open it from your phone or anywhere | [docs/Remote_Access.md](docs/Remote_Access.md) (your own domain, like a website) |
+| Open it from your phone or anywhere | [Put your dashboard online](docs/Remote_Access.md) |
 | Stop and remove it | Double-click **`Uninstall.cmd`** (keeps your data until you delete the folder) |
+| See how any number is calculated | Open **How it's calculated** in the dashboard's menu |
+| Understand the Farms table and filters | [docs/Farm_Table.md](docs/Farm_Table.md) |
+| See which actions each farm runs | [docs/Action_Config.md](docs/Action_Config.md) |
+| Understand alerts and unknown bot messages | [docs/Alerts.md](docs/Alerts.md) |
 | Something's wrong | [docs/Troubleshooting.md](docs/Troubleshooting.md) |
 
 ## What it installs on your PC

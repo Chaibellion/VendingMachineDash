@@ -1,6 +1,6 @@
 'use strict';
 
-// Auto Rally: the Home card and the Auto Rally page (docs/Auto_Rally_Plan.md). Both read
+// Auto Rally: the Home card and the Auto Rally page. Both read
 // GET /api/rally (server/api/rallyRoutes.js). Loaded after app.js.
 (function () {
   const fd = window.fd;
@@ -18,7 +18,6 @@
     failed: 'Failed',
     paused: 'Paused',
   };
-  const OPEN_KEY = 'vd-rally-open';
 
   const n = (v) => (v == null ? '—' : Number(v).toLocaleString());
   const pad = (v) => String(v).padStart(2, '0');
@@ -53,7 +52,7 @@
       const high = f.infirmary.limit_pct && f.infirmary.pct >= f.infirmary.limit_pct * 0.8;
       infirmary = `infirmary <b class="${high ? 'pg-bad' : ''}">${f.infirmary.pct} %</b>${f.infirmary.limit_pct != null ? ' of ' + f.infirmary.limit_pct + ' %' : ''}`;
     }
-    const today = counts
+    const lastDay = counts
       ? `<div class="rl-tile-foot"><span><b>${n(counts.started.h24)}</b> started · <b>${n(counts.joined.h24)}</b> joined in 24 h</span><span>last hour: <b>${n(counts.started.h1)}</b> started · <b>${n(counts.joined.h1)}</b> joined</span></div>`
       : '';
     return `<div class="rl-tile">
@@ -63,19 +62,19 @@
         <div>${own}</div>
         <div>${infirmary}${visit ? ' · ' + visit : ''}</div>
       </div>
-      ${today}
+      ${lastDay}
     </div>`;
   }
 
   /* ---------------- Home card ---------------- */
   function renderHomeCard(data) {
     const card = document.getElementById('rallyCard');
-    if (!data || !data.farms || !data.farms.length) {
+    // Nothing to show, or the bot has no worker on the Auto Rally tab.
+    if (!data || !data.farms || !data.farms.length || data.tab_on === false) {
       card.hidden = true;
       return;
     }
     card.hidden = false;
-    card.classList.toggle('collapsed', localStorage.getItem(OPEN_KEY) === '0');
     const c = data.counts;
     document.getElementById('rallyHeadSub').textContent =
       `${n(c.started.h24)} started · ${n(c.joined.h24)} joined in 24 h`;
@@ -88,11 +87,6 @@
         : `<div class="rl-tile-foot"><span>${n(c.started.h24)} started · ${n(c.joined.h24)} joined in 24 h</span></div>`) +
       `<a class="rl-more" href="#/rally">Open Auto Rally →</a>`;
   }
-  document.getElementById('rallyCardHead').addEventListener('click', () => {
-    const card = document.getElementById('rallyCard');
-    card.classList.toggle('collapsed');
-    localStorage.setItem(OPEN_KEY, card.classList.contains('collapsed') ? '0' : '1');
-  });
 
   /* ---------------- Page ---------------- */
   // Started / joined (and the misses) in total, 24 h, 12 h and 1 h.
@@ -244,8 +238,7 @@
       : '<p class="dash table-empty">No problems recorded.</p>';
   }
 
-  async function loadPage() {
-    const d = await fd.api('/api/rally' + fd.filterQuery());
+  function showPage(d) {
     const many = d.farms.length > 1;
     document.getElementById('rlNowSub').textContent = d.farms.length
       ? d.farms.length + ' farm' + (many ? 's' : '') + ' on Auto Rally'
@@ -260,7 +253,7 @@
     renderVisits(d.visits, many);
     renderProblems(d.recent_problems, many);
   }
-  fd.pageLoaders.rally = loadPage;
+  fd.livePage('rally', (get) => get('/api/rally' + fd.filterQuery()), showPage);
 
   window.fdRally = { renderHomeCard };
 })();

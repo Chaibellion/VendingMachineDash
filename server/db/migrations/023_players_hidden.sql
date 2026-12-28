@@ -1,4 +1,4 @@
--- Hide a whole player (owner, 14 Dec 2026): one click hides the player and every farm assigned
+-- Hide a whole player: one click hides the player and every farm assigned
 -- to them, e.g. a friend's farms that the bot runs one week and switches off the next.
 --
 -- players.hidden is the player's own flag. The farms' own `hidden` flags are never touched, so

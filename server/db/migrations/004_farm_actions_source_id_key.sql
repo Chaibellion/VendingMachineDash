@@ -1,4 +1,4 @@
--- BotDaddy_Findings.md §3: "gather" appears twice per account — a primary
+-- "gather" appears twice per account — a primary
 -- configurable entry and a fixed-id fallback entry (id
 -- a656c414-2263-4f9c-b840-82e2f6ebd837, identical across every account). The
 -- original UNIQUE(farm_id, action_key) meant the second "gather" row upserted

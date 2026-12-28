@@ -1,26 +1,27 @@
 'use strict';
 
-// The numbers behind the Progress page (docs/Progress_Plan.md §3). Pure functions: no
+// The numbers behind the Progress page. Pure functions: no
 // database, no clock. progressRoutes.js loads the rows and history and passes `now` in.
 //
 // History points are { value, at } in time order, from progress_history: one point per
 // change plus a first reading, so a value holds until the next point.
 
 const { botTime } = require('../ingest/progress');
+const { chForecast } = require('./chLevelTimes');
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
 const PACE_WINDOW_DAYS = { build: 14, research: 14, training: 7 };
 const MIN_PACE_DAYS = 3; // no ETA from less history than this
-const ETA_MAX_DAYS = 365; // longer ETAs show "—" (owner, 7 Dec 2026)
+const ETA_MAX_DAYS = 365; // longer ETAs show "—"
 const STALE_TURN_GAPS = 2; // stale when not checked for 2 usual turn gaps
 const STALE_FALLBACK_MS = 24 * HOUR_MS; // for farms with no turn gap yet
 const LONG_BLOCK_TURN_GAPS = 3; // "for 3 visits running"
 const LONG_BLOCK_FALLBACK_MS = 24 * HOUR_MS;
 const REQUIREMENT_WARN_MS = 3 * DAY_MS; // "needs Academy for more than 3 days"
 
-// One main blocker per row: the first in this order wins (§3.5).
+// One main blocker per row: the first in this order wins.
 const BLOCKER_ORDER = [
   'building_missing',
   'stuck',
@@ -67,6 +68,32 @@ function change(points, now, days) {
   return { gain: current.value - base.value, spanDays, early, current: current.value };
 }
 
+// The same for a count that only grows (troops trained): its rises added up. The bot sometimes
+// starts such a count at 0 again, and "now minus then" would lose everything before that. A drop
+// that is made good later was a wrong reading (another character's count), so those points don't count.
+function rises(points, now, days) {
+  const c = change(points, now, days);
+  if (!c) return null;
+  const start = now - days * DAY_MS;
+  const from = Math.max(
+    points.findLastIndex((p) => p.at <= start),
+    0,
+  ); // where change() starts too
+  let gain = 0;
+  let last = points[from].value;
+  // The highest value still to come after each point, to tell a restart from a wrong reading.
+  const highestAfter = new Array(points.length).fill(-Infinity);
+  for (let i = points.length - 2; i >= 0; i--)
+    highestAfter[i] = Math.max(highestAfter[i + 1], points[i + 1].value);
+  for (let i = from + 1; i < points.length; i++) {
+    const { value } = points[i];
+    if (value < last && highestAfter[i] >= last) continue;
+    gain += Math.max(0, value - last);
+    last = value;
+  }
+  return { ...c, gain };
+}
+
 const perDay = (c) => (c && c.spanDays > 0 ? c.gain / c.spanDays : null);
 
 // Days to cover `remaining` at `ratePerDay`. Hidden (null) with too little history, no
@@ -97,8 +124,12 @@ const longBlock = (turnGapMs) => (turnGapMs ? LONG_BLOCK_TURN_GAPS * turnGapMs :
 // ── Build ────────────────────────────────────────────────────────────────────────────
 // A builder is idle when it could be working but isn't: waiting, short, stuck, or its
 // upgrade finished and the bot hasn't been back. Locked and goal-reached queues aren't idle.
+// Idle is one of two things: 'waiting' for the bot's next visit, which sorts
+// itself out, or 'blocked' by something a visit doesn't fix (resources, a requirement, a screen).
+const idleReason = (idle, blocked) => (!idle ? null : blocked ? 'blocked' : 'waiting');
 const BUSY = new Set(['Building', 'Helping']);
 const NOT_IDLE = new Set(['Locked', 'GoalReached']);
+const BUILDER_BLOCKED = new Set(['Short', 'Stuck', 'Unknown']);
 
 function builderCards(row, now) {
   const cards = parseJson(row.builders_json, []);
@@ -108,6 +139,7 @@ function builderCards(row, now) {
     const busyUntil =
       botTime(c?.BusyUntilUtc) ?? (i === 0 ? row.q1_finish_at : i === 1 ? row.q2_finish_at : null);
     const finished = busyUntil !== null && busyUntil < now;
+    const idle = !NOT_IDLE.has(status) && (!BUSY.has(status) || finished);
     return {
       status,
       role: c?.Role ?? null,
@@ -115,13 +147,29 @@ function builderCards(row, now) {
       detail: c?.Detail ?? null,
       busy_until: busyUntil,
       left_ms: busyUntil !== null && busyUntil > now ? busyUntil - now : null,
-      idle: !NOT_IDLE.has(status) && (!BUSY.has(status) || finished),
+      idle,
+      idle_reason: idleReason(idle, BUILDER_BLOCKED.has(status)),
       idle_for_ms: BUSY.has(status) && finished ? now - busyUntil : null,
     };
   });
 }
 
-function computeBuild(row, { now, turnGapMs = null, profile = null, chHistory = [] }) {
+// How many of the builders or troops are idle, by reason.
+const idleCounts = (list) => ({
+  waiting: list.filter((x) => x.idle_reason === 'waiting').length,
+  blocked: list.filter((x) => x.idle_reason === 'blocked').length,
+});
+
+// When the Chief's Hall upgrade running now ends: a builder on "Chief's Hall 13→14" (one on
+// "Requirement for Chief's Hall 15" builds something else first). Null when none runs.
+const hallFinishAt = (cards) =>
+  cards.find((c) => c.status === 'Building' && /^Chief's Hall/.test(c.text || ''))?.busy_until ?? null;
+
+// chAverages: Map CH level -> average days on it (chLevelTimes.js).
+function computeBuild(
+  row,
+  { now, turnGapMs = null, profile = null, chHistory = [], chAverages = new Map() },
+) {
   const cards = builderCards(row, now);
   const fresh = freshness(row.checked_at, now, turnGapMs);
   const target = profile?.ch_target ?? null;
@@ -132,6 +180,14 @@ function computeBuild(row, { now, turnGapMs = null, profile = null, chHistory = 
   for (let i = 1; i < chHistory.length; i++) {
     if (chHistory[i].value > chHistory[i - 1].value) lastLevelUp = chHistory[i].at;
   }
+  const forecast = chForecast({
+    level,
+    target,
+    levelSince: chHistory.at(-1)?.at ?? null,
+    finishAt: hallFinishAt(cards),
+    averages: chAverages,
+    now,
+  });
   const goalReached =
     (target !== null && level !== null && level >= target) ||
     (cards.length > 0 && cards.every((c) => c.status === 'GoalReached'));
@@ -150,13 +206,14 @@ function computeBuild(row, { now, turnGapMs = null, profile = null, chHistory = 
     result: row.result,
     requirements_met_for: row.requirements_met_for,
     builders: cards,
-    idle_builders: cards.filter((c) => c.idle).length,
+    idle_builders: idleCounts(cards),
     goal_reached: goalReached,
     level_ups_per_day: rate,
     pace_early: pace ? pace.early : null,
     pace_days: pace ? pace.spanDays : 0, // how much history the pace is based on
     levels_7d: change(chHistory, now, 7)?.gain ?? 0,
-    eta: eta(target !== null && level !== null ? target - level : null, rate, pace?.spanDays),
+    next_level: forecast.next,
+    goal: forecast.goal,
     last_level_up_at: lastLevelUp,
     speedups_out_since: row.speedups_out_since,
     blocker: pickBlocker([
@@ -212,7 +269,9 @@ function computeResearch(
   }
 
   const running = row.state === 1 && (row.finish_at === null || row.finish_at > now);
-  const blockedFor = [2, 3, 5].includes(row.state) && row.state_since !== null ? now - row.state_since : null;
+  const blocked = [2, 3, 5].includes(row.state); // needs a requirement, short, screen problem
+  const blockedFor = blocked && row.state_since !== null ? now - row.state_since : null;
+  const idle = !running && row.state !== 4;
   const node = row.node_key;
   return {
     checked_at: row.checked_at,
@@ -230,7 +289,8 @@ function computeResearch(
     running,
     finish_at: row.finish_at,
     left_ms: running && row.finish_at !== null ? row.finish_at - now : null,
-    idle: !running && row.state !== 4,
+    idle,
+    idle_reason: idleReason(idle, blocked),
     blocked_for_ms: blockedFor,
     path,
     path_total: path.length,
@@ -268,11 +328,12 @@ const TROOP_NAMES = { infantry: 'Infantry', pikemen: 'Pikemen', archer: 'Archer'
 
 function computeTroop(row, now, points) {
   const best = row.batch_size && row.batch_minutes ? (row.batch_size * 1440) / row.batch_minutes : null;
-  const c = change(points, now, PACE_WINDOW_DAYS.training);
+  const c = rises(points, now, PACE_WINDOW_DAYS.training);
   const real = perDay(c);
   const target = row.target;
   const done = target !== null && row.trained >= target;
   const running = row.state === 1 && row.finish_at !== null && row.finish_at > now;
+  const idle = !done && !running;
   return {
     troop: row.troop,
     tier: row.tier,
@@ -286,14 +347,15 @@ function computeTroop(row, now, points) {
     batch_minutes: row.batch_minutes,
     running,
     left_ms: running ? row.finish_at - now : null,
-    idle: !done && !running,
+    idle,
+    idle_reason: idleReason(idle, row.state === 2 || row.state === 5), // short, no barracks
     done,
     real_per_day: real,
     best_per_day: best,
     queue_use: best && real !== null ? Math.min(1, Math.max(0, real) / best) : null,
     pace_early: c ? c.early : null,
     pace_days: c ? c.spanDays : 0,
-    trained_7d: change(points, now, 7)?.gain ?? 0,
+    trained_7d: rises(points, now, 7)?.gain ?? 0,
     eta: eta(target !== null ? target - row.trained : null, real, c?.spanDays),
     checked_at: row.checked_at,
   };
@@ -325,11 +387,11 @@ function computeTraining(rows, { now, turnGapMs = null, profile = null, history 
     ...fresh,
     profile: profile?.name ?? null,
     troops,
-    idle_troops: troops.filter((t) => t.idle).length,
+    idle_troops: idleCounts(troops),
     queue_use: bestSum
       ? Math.min(1, withBoth.reduce((n, t) => n + Math.max(0, t.real_per_day), 0) / bestSum)
       : null,
-    trained_7d: troops.reduce((n, t) => n + Math.max(0, t.trained_7d), 0),
+    trained_7d: troops.reduce((n, t) => n + t.trained_7d, 0),
     goal_reached: goalReached,
     blocker: pickBlocker([
       missing.length &&
@@ -352,6 +414,7 @@ module.exports = {
   computeTraining,
   pickBlocker,
   change,
+  rises,
   eta,
   freshness,
   BLOCKER_ORDER,

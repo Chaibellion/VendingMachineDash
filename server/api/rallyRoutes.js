@@ -1,7 +1,7 @@
 'use strict';
 
-// GET /api/rally (and /p/:token/api/rally): the Auto Rally page and Home's Auto Rally card
-// (docs/Auto_Rally_Plan.md). Everything comes from rally_events (the log, rally.js), farm_runs
+// GET /api/rally (and /p/:token/api/rally): the Auto Rally page and Home's Auto Rally
+// card. Everything comes from rally_events (the log, rally.js), farm_runs
 // (the visits) and rally_state (rally.json). A rally farm is any farm with rally lines; the
 // request's players[]/farms[]/tabs[] filter and player scope apply as on the other pages.
 //
@@ -35,7 +35,7 @@ const IN_FARMS = `farm_id IN (SELECT value FROM json_each(?))`;
 function statements(db) {
   return {
     rallyFarms: db.prepare(`
-      SELECT f.id, f.name, f.tab, f.active, f.instance_id FROM visible_farms f
+      SELECT f.id, f.name, f.active, f.instance_id FROM visible_farms f
       WHERE EXISTS (SELECT 1 FROM rally_events e WHERE e.farm_id = f.id)
       ORDER BY f.name COLLATE NOCASE`),
     counts: db.prepare(`
@@ -83,6 +83,10 @@ function statements(db) {
       SELECT code, own, detail FROM rally_events
       WHERE farm_id = ? AND kind = 'visit_result' AND ts >= ? AND ts <= ? ORDER BY ts DESC LIMIT 1`),
     state: db.prepare(`SELECT * FROM rally_state WHERE farm_id = ? ORDER BY character LIMIT 1`),
+    // Workers of the bot's Auto Rally tab(s); no row at all until the shipper has sent the tabs.
+    tabWorkers: db.prepare(
+      `SELECT SUM(CASE WHEN kind = 'Rally' THEN workers ELSE 0 END) AS workers FROM bot_tabs`,
+    ),
     server: db.prepare(`SELECT bot_running FROM servers ORDER BY last_ingest_at DESC LIMIT 1`),
   };
 }
@@ -104,7 +108,6 @@ function farmNow(s, f, now, botRunning) {
   return {
     farm_id: f.id,
     name: f.name,
-    tab: f.tab,
     active: !!f.active,
     status,
     visit_started_at: run ? run.started_at - (run.boot_seconds ?? 0) * 1000 : null,
@@ -184,6 +187,8 @@ function buildRallySummary(db) {
     return {
       now,
       bot_running: botRunning,
+      // Off = no worker on the Auto Rally tab: Home then hides its card. Tabs unknown counts as on.
+      tab_on: s.tabWorkers.get().workers !== 0,
       farms: farms.map((f) => farmNow(s, f, now, botRunning)),
       counts: windowCounts(s, ids, now),
       hourly: hourly(s, ids, now),

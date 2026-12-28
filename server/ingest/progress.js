@@ -1,26 +1,29 @@
 'use strict';
 
 // Files Vending Machine's Build, Research and Training rows (POST /ingest/progress) into the
-// progress_* tables (migration 014). The plan, the calculations built on these tables and the
-// page design are in docs/Progress_Plan.md; the bot's fields are described in
-// docs/intake/Build_Research_Training.md.
+// progress_* tables (migration 014). The numbers built on them are in
+// server/api/progressCalc.js.
 //
 // The shipper sends the bot's rows unchanged (its own column names: Character, CheckedAtUtc,
 // …). Only the columns listed here are read; anything else in a row is ignored.
 //
 // For each row:
 //   - it is matched to a dashboard farm by the "<Farm>" part of its key, through the farm
-//     names and the renames the log reader has learned, and to a character by "<c>"
-//     (position c + 1 on a two-character farm);
+//     names and the renames the log reader has learned, and to a character by its slot "<c>"
+//     (server/characterStore.js);
 //   - it replaces the stored row only if the bot checked it more recently;
 //   - a number that changed (CH level, a research level, troops trained) adds a
 //     progress_history row, so rates and ETAs can be worked out later;
 //   - research rows teach research names ("Started Food Gathering I 4→5") and max levels.
 
 const { learnedAliases } = require('./vending');
+const { characterStore } = require('../characterStore');
+const { visitCharacters } = require('../visitCharacters');
 
 const TROOPS = ['infantry', 'pikemen', 'archer', 'porter']; // the bot's Troop 0..3
 const HISTORY_DAYS = 90;
+// A row waits at most this long for its visit to end (its log lines may never come).
+const HOLD_MAX_MS = 24 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 // The bot writes UTC times as "2026-12-08 02:32:51.7778268" (and ISO with "Z" inside
@@ -101,7 +104,6 @@ function trimProfile(kind, p) {
 function profileStatements(db) {
   return {
     farms: db.prepare('SELECT id, name, research_profile FROM farms'),
-    characters: db.prepare('SELECT id, farm_id, position FROM active_characters'),
     bumpLastIngest: db.prepare('UPDATE servers SET last_ingest_at = ? WHERE id = ?'),
 
     upsertProfile: db.prepare(`
@@ -149,7 +151,22 @@ function historyAndNameStatements(db) {
     history: db.prepare(`
       INSERT INTO progress_history (bot_key, farm_id, character_id, kind, subject, value, at)
       VALUES (?, ?, ?, ?, ?, ?, ?)`),
-    pruneHistory: db.prepare('DELETE FROM progress_history WHERE at < ?'),
+    // The last value recorded for a character, whatever the bot key.
+    lastValue: db
+      .prepare(
+        `SELECT value FROM progress_history WHERE farm_id = ? AND character_id = ? AND kind = ? AND subject IS ?
+         ORDER BY at DESC, id DESC LIMIT 1`,
+      )
+      .pluck(),
+    hold: db.prepare('INSERT INTO progress_held (farm_id, kind, row_json) VALUES (?, ?, ?)'),
+    held: db.prepare('SELECT * FROM progress_held ORDER BY id'),
+    release: db.prepare('DELETE FROM progress_held'),
+    // Each value's newest old point stays: it is what the value was when the kept history begins.
+    pruneHistory: db.prepare(`
+      DELETE FROM progress_history AS old WHERE at < @before AND EXISTS (
+        SELECT 1 FROM progress_history newer
+        WHERE newer.bot_key = old.bot_key AND newer.kind = old.kind AND newer.subject IS old.subject
+          AND newer.character_id IS old.character_id AND newer.at > old.at AND newer.at < @before)`),
 
     getName: db.prepare('SELECT * FROM research_names WHERE key = ?'),
     putName: db.prepare(`
@@ -169,14 +186,18 @@ function historyAndNameStatements(db) {
 // Rows with no farm (or no character yet) are matched again on every push: the farm may
 // have arrived through /ingest/profile, or the log reader may have learned a rename since.
 function rematchStatements(db) {
-  const unmatchedSql = (table) =>
-    `SELECT DISTINCT bot_key FROM ${table} WHERE farm_id IS NULL OR character_id IS NULL`;
-  const rematch = ['progress_build', 'progress_research', 'progress_training', 'progress_history'].map(
-    (table) => ({
-      keys: db.prepare(unmatchedSql(table)),
-      set: db.prepare(`UPDATE ${table} SET farm_id = ?, character_id = ? WHERE bot_key = ?`),
-    }),
-  );
+  const unmatchedSql = (table, at) =>
+    `SELECT rowid AS id, bot_key, farm_id, character_id, ${at} AS at FROM ${table}
+     WHERE farm_id IS NULL OR character_id IS NULL`;
+  const rematch = [
+    ['progress_build', 'checked_at'],
+    ['progress_research', 'checked_at'],
+    ['progress_training', 'checked_at'],
+    ['progress_history', 'at'],
+  ].map(([table, at]) => ({
+    rows: db.prepare(unmatchedSql(table, at)),
+    set: db.prepare(`UPDATE ${table} SET farm_id = ?, character_id = ? WHERE rowid = ?`),
+  }));
   const countUnmatched = db.prepare(`
     SELECT COUNT(*) AS n FROM (
       SELECT bot_key FROM progress_build WHERE farm_id IS NULL
@@ -187,19 +208,21 @@ function rematchStatements(db) {
 
 // --- Pure steps ---------------------------------------------------------------------------
 
-// A bot key -> its farm and character, from the farms table, learned renames and characters.
-function makeMatcher(aliases, farms, characters) {
+// A bot key -> its farm and character, from the farms table and learned renames; `characterIn`
+// (farm id, slot) gives the character. A row checked during a settled visit belongs to whoever
+// played then (`playedAt`, visitCharacters.js), which is nobody when that isn't certain.
+function makeMatcher(aliases, farms, characterIn, playedAt = () => undefined) {
   const byName = new Map();
   for (const [name, id] of aliases) byName.set(name, id);
   for (const f of farms) byName.set(f.name.toLowerCase(), f.id); // the farms table wins over an alias
   const researchProfile = new Map(farms.map((f) => [f.id, f.research_profile]));
-  const chars = new Map(characters.map((c) => [`${c.farm_id}#${c.position}`, c.id]));
   return {
-    match(botKey) {
+    match(botKey, at = null) {
       const k = splitKey(botKey);
       const farmId = k ? (byName.get(k.farmName.toLowerCase()) ?? null) : null;
-      const characterId = farmId ? (chars.get(`${farmId}#${k.c + 1}`) ?? null) : null;
-      return { farmId, characterId };
+      const inSlot = farmId ? characterIn(farmId, k.c) : null;
+      const played = inSlot !== null && at !== null ? playedAt(farmId, at) : undefined;
+      return { farmId, characterId: played === undefined ? inSlot : played };
     },
     researchProfileOf: (farmId) => researchProfile.get(farmId) ?? null,
   };
@@ -337,7 +360,7 @@ function ingestProfiles(p, profiles) {
   return count;
 }
 
-// Each kind's row step returns 'invalid', 'skipped' (not newer) or 'stored'.
+// Each kind's row step returns 'invalid', 'skipped' (not newer, or nobody's), 'held' or 'stored'.
 function ingestRows(rows, step) {
   const tally = { received: 0, stored: 0, invalid: 0 };
   for (const row of rows || []) {
@@ -349,16 +372,53 @@ function ingestRows(rows, step) {
   return tally;
 }
 
+// The bot's CharacterProfiles: the in-game ID and name it read in each slot. Oldest first, so a
+// slot's story replays in order; readings the dashboard already has change nothing.
+function ingestCharacters(p, store, rows) {
+  const readings = (rows || [])
+    .map((row) => ({ ...splitKey(row?.Character), at: botTime(row?.ReadAtUtc), row }))
+    .filter((r) => r.farmName && r.at !== null && /^\d+$/.test(r.row.GameId ?? ''))
+    .sort((a, b) => a.at - b.at);
+  for (const { c, at, row } of readings) {
+    const { farmId } = p.m.match(row.Character);
+    if (farmId) store.identify(farmId, c, row.GameId, row.Name?.trim() || null, at);
+  }
+  return readings.length;
+}
+
+// Whose row this is, or why it can't be stored: `outcome` 'held' while its visit isn't settled
+// (visitCharacters.js), 'skipped' when it isn't certain who played. The row stored before stays then,
+// so a page goes on showing the last certain one.
+function placeRow(p, kind, row, checked) {
+  const ids = p.m.match(row.Character, checked);
+  if (ids.farmId === null || checked === null) return { ids };
+  if (p.now - checked < HOLD_MAX_MS && p.visits.isUndecided(ids.farmId, checked)) {
+    p.stmt.hold.run(ids.farmId, kind, JSON.stringify(row));
+    return { ids, outcome: 'held' };
+  }
+  if (p.visits.playedAt(ids.farmId, checked) === null) return { ids, outcome: 'skipped' };
+  return { ids };
+}
+
+// Whether a value belongs in the character's history. Normally `changed` (against the row stored
+// before) says so; when that row was nobody's or another character's, its own last value does.
+function isNews(p, prev, ids, kind, subject, value, changed) {
+  if (!prev || ids.characterId === null || prev.character_id === ids.characterId) return changed;
+  return p.stmt.lastValue.get(ids.farmId, ids.characterId, kind, subject) !== value;
+}
+
 function ingestBuildRow(p, row) {
   const checked = botTime(row?.CheckedAtUtc);
   if (!splitKey(row?.Character) || checked === null) return 'invalid';
   const prev = p.stmt.getBuild.get(row.Character);
   if (prev && prev.checked_at >= checked) return 'skipped';
-  const ids = p.m.match(row.Character);
+  const { ids, outcome } = placeRow(p, 'build', row, checked);
+  if (outcome) return outcome;
   const record = buildRecord(row, prev, ids, checked, p.now);
   p.stmt.putBuild.run(record);
   const cityLevel = record.city_level;
-  if (cityLevel !== null && (!prev || prev.city_level !== cityLevel)) {
+  const changed = !prev || prev.city_level !== cityLevel;
+  if (cityLevel !== null && isNews(p, prev, ids, 'ch_level', null, cityLevel, changed)) {
     p.stmt.history.run(row.Character, ids.farmId, ids.characterId, 'ch_level', null, cityLevel, checked);
   }
   return 'stored';
@@ -375,12 +435,15 @@ function ingestResearchRow(p, row) {
   if (!splitKey(row?.Character) || checked === null || !Number.isInteger(row.State)) return 'invalid';
   const prev = p.stmt.getResearch.get(row.Character);
   if (prev && prev.checked_at >= checked) return 'skipped';
-  const ids = p.m.match(row.Character);
+  const { ids, outcome } = placeRow(p, 'research', row, checked);
+  if (outcome) return outcome;
   const levels = parseJson(row.Levels, {});
   p.stmt.putResearch.run(researchRecord(row, prev, ids, checked, p.now));
 
   const prevLevels = prev ? parseJson(prev.levels_json, {}) : {};
-  for (const [key, value] of changedLevels(levels, prevLevels)) {
+  const sameOwner = !prev || ids.characterId === null || prev.character_id === ids.characterId;
+  for (const [key, value] of changedLevels(levels, sameOwner ? prevLevels : {})) {
+    if (!isNews(p, prev, ids, 'research_level', key, value, true)) continue;
     p.stmt.history.run(row.Character, ids.farmId, ids.characterId, 'research_level', key, value, checked);
   }
 
@@ -404,10 +467,12 @@ function ingestTrainingRow(p, row) {
   const checked = botTime(row.CheckedAtUtc);
   const prev = p.stmt.getTraining.get(row.Character, troop);
   if (trainingUnchanged(prev, row, checked)) return 'skipped';
-  const ids = p.m.match(row.Character);
+  const { ids, outcome } = placeRow(p, 'training', row, checked);
+  if (outcome) return outcome;
   const record = trainingRecord(row, prev, ids, troop, checked, p.now);
   p.stmt.putTraining.run(record);
-  if (!prev || prev.trained !== record.trained) {
+  const changed = !prev || prev.trained !== record.trained;
+  if (isNews(p, prev, ids, 'trained', troop, record.trained, changed)) {
     p.stmt.history.run(
       row.Character,
       ids.farmId,
@@ -421,11 +486,21 @@ function ingestTrainingRow(p, row) {
   return 'stored';
 }
 
+const ROW_STEPS = { build: ingestBuildRow, research: ingestResearchRow, training: ingestTrainingRow };
+
+// Rows whose visit has been settled since are filed now; the others are held again.
+function releaseHeld(p) {
+  const held = p.stmt.held.all();
+  if (held.length) p.stmt.release.run();
+  for (const { kind, row_json } of held) ROW_STEPS[kind](p, JSON.parse(row_json));
+}
+
 function rematchUnmatched(p, rematch) {
-  for (const { keys, set } of rematch) {
-    for (const { bot_key } of keys.all()) {
-      const { farmId, characterId } = p.m.match(bot_key);
-      if (farmId) set.run(farmId, characterId, bot_key);
+  for (const { rows, set } of rematch) {
+    for (const row of rows.all()) {
+      const { farmId, characterId } = p.m.match(row.bot_key, row.at);
+      const changed = farmId !== row.farm_id || characterId !== row.character_id;
+      if (farmId && changed) set.run(farmId, characterId, row.id);
     }
   }
 }
@@ -436,15 +511,18 @@ function buildProgressIngest(db) {
 
   function ingest(serverId, body) {
     const now = Date.now();
-    const m = makeMatcher(learnedAliases(db), stmt.farms.all(), stmt.characters.all());
-    const p = { stmt, m, now };
+    const store = characterStore(db);
+    const visits = visitCharacters(db);
+    const m = makeMatcher(learnedAliases(db), stmt.farms.all(), store.lookup, visits.playedAt);
+    const p = { stmt, m, visits, now };
     const counts = {};
     counts.profiles = ingestProfiles(p, body.profiles);
-    counts.build = ingestRows(body.build, (row) => ingestBuildRow(p, row));
-    counts.research = ingestRows(body.research, (row) => ingestResearchRow(p, row));
-    counts.training = ingestRows(body.training, (row) => ingestTrainingRow(p, row));
+    counts.characters = ingestCharacters(p, store, body.characters); // first: the rows below ask for them
+    releaseHeld(p); // before the newer rows
+    for (const [kind, step] of Object.entries(ROW_STEPS))
+      counts[kind] = ingestRows(body[kind], (row) => step(p, row));
     rematchUnmatched(p, rematch);
-    stmt.pruneHistory.run(now - HISTORY_DAYS * DAY_MS);
+    stmt.pruneHistory.run({ before: now - HISTORY_DAYS * DAY_MS });
     stmt.bumpLastIngest.run(now, serverId);
     counts.unmatched = countUnmatched.get().n;
     return counts;

@@ -1,6 +1,6 @@
 'use strict';
 
-// Auto Rally alerts (docs/Auto_Rally_Plan.md §5), checked with the other dashboard alerts after
+// Auto Rally alerts, checked with the other dashboard alerts after
 // every ingest. Each one alerts once per episode, so reading it doesn't bring it back on the next
 // 5-minute tick. Thresholds can be tuned in .env without a code change.
 //

@@ -1,7 +1,7 @@
 -- Vending Machine action keys are now the bot's own action names (server/vendingActions.js),
 -- so actions it adds later need no code change. Timings recorded by the first version of
--- the log reader used FarmDash-style keys; this renames them so no history is split.
--- Only keys that reader wrote are touched (BotDaddy never used these on this database).
+-- the log reader used other keys; this renames them so no history is split.
+-- Only keys that reader wrote are touched.
 UPDATE action_timings SET action_key = 'mail' WHERE action_key = 'collect_mail';
 UPDATE action_timings SET action_key = 'gifts' WHERE action_key = 'tribe_gifts';
 UPDATE action_timings SET action_key = 'tech' WHERE action_key = 'tribe_tech';

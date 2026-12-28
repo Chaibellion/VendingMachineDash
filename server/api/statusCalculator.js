@@ -1,22 +1,23 @@
 'use strict';
 
-// Product Spec Section 8 — status is computed fresh on every read, never stored.
+// Status is computed fresh on every read, never stored.
 //
-// Redesigned 2026-09-10 after the operator caught a real problem with the original design
-// (and the spec it came from): "late" was based on time-since-activity vs. that farm's
-// own CYCLE DURATION (how long one pass takes). With many farms sharing few concurrent
-// worker slots, how often a specific farm gets a turn is driven by queue depth, not its
-// own cycle length — confirmed against real data, one farm's own two completions were
-// 462 minutes apart despite a ~7 minute cycle. Cycle duration and turn frequency are
-// different things; this file now tracks both separately.
-const RUNNING_WINDOW_MS = 10 * 60 * 1000;
-const SLOW_MULTIPLIER = 3.0; // 1.5 -> 2.0 (2026-09-14) -> 3.0 (2026-09-21) -- still firing too often
+// "Late" goes by how often a farm gets a turn, not by how long its visits take. Many farms share few
+// worker slots, so the wait for a turn depends on the queue: one farm's visits were 462 minutes
+// apart although each took about 7.
+//
+// "Running" means the bot is on the farm right now: a visit is open. A visit
+// whose end never reached the log would stay open for ever, so one without any sign of life for
+// this long no longer counts. The longest real actions take about an hour.
+const OPEN_VISIT_QUIET_MS = 3 * 60 * 60 * 1000;
+const SLOW_MULTIPLIER = 3.0; // 1.5 and 2.0 fired too often
 const SLOW_FLOOR_SECONDS = 5 * 60; // ignore anything under median + 5m even if the ratio trips
 const LATE_GAP_MULTIPLIER = 2;
 const MIN_SAMPLES = 3;
 const CYCLE_DURATION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const TURN_GAP_RUN_COUNT = 15; // rolling window, not a fixed day count — adapts quickly if concurrency changes
 const SLOW_CHECK_RUN_COUNT = 5;
+const SLOW_CHECK_MIN_SLOW = 2;
 
 function median(numbers) {
   if (numbers.length === 0) return null;
@@ -177,7 +178,7 @@ function buildStatusCalculator(db) {
     const turnGaps = computeGaps(starts);
     const turnGapMedian = turnGaps.length ? median(turnGaps.map((g) => g.gapMs)) : null;
 
-    const signals = d.signals
+    const signals = [...d.signals, openRun?.started_at]
       .filter((v) => v != null)
       .map((v) => (typeof v === 'string' ? Date.parse(v) : v));
     const lastActivityAt = signals.length ? Math.max(...signals) : null;
@@ -195,33 +196,22 @@ function buildStatusCalculator(db) {
     if (sampleCount < MIN_SAMPLES && !openRun) {
       return { ...base, status: 'unknown', slowRun: null };
     }
-    if (lastActivityAt !== null && now - lastActivityAt <= RUNNING_WINDOW_MS) {
+    if (openRun && now - lastActivityAt <= OPEN_VISIT_QUIET_MS) {
       return { ...base, status: 'running', slowRun: null };
     }
 
-    // Slow: check the last few completed runs individually, not an average — a single
-    // bad cycle among otherwise-normal ones should still surface, not get smoothed away.
-    // Threshold is the greater of the ratio and an absolute floor (median + 5m), so short
-    // cycles don't trip on a few extra minutes.
+    // Slow: at least SLOW_CHECK_MIN_SLOW of the last SLOW_CHECK_RUN_COUNT visits far over this farm's
+    // own usual. One long visit is normal (a Staging Post round takes 10 to 30 minutes), so it
+    // takes two. The threshold is the greater of the ratio and an absolute floor
+    // (median + 5m), so short visits don't trip on a few extra minutes. slowRun = the newest of them.
     let slowRun = null;
     if (cycleDurationMedian !== null) {
       const slowThreshold = Math.max(
         cycleDurationMedian * SLOW_MULTIPLIER,
         cycleDurationMedian + SLOW_FLOOR_SECONDS,
       );
-      const recentRuns = d.lastNDesc();
-      slowRun = recentRuns.find((r) => r.duration_seconds > slowThreshold) || null;
-      if (openRun) {
-        const elapsedSeconds = (now - openRun.started_at) / 1000;
-        if (elapsedSeconds > slowThreshold) {
-          slowRun = slowRun || {
-            id: openRun.id,
-            started_at: openRun.started_at,
-            duration_seconds: Math.round(elapsedSeconds),
-            openRun: true,
-          };
-        }
-      }
+      const slowRuns = d.lastNDesc().filter((r) => r.duration_seconds > slowThreshold);
+      if (slowRuns.length >= SLOW_CHECK_MIN_SLOW) slowRun = slowRuns[0];
     }
 
     // Late: judged against turn-gap, not cycle duration — see file header. Takes

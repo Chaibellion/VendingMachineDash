@@ -1,4 +1,4 @@
--- A visit's boot time (owner, 2026-12-13): Home's "Last cycle" and "Avg cycle" show a visit from
+-- A visit's boot time: Home's "Last cycle" and "Avg cycle" show a visit from
 -- the emulator's launch to its close, so each visit keeps how long its emulator took to boot:
 -- "<Farm>: Launching MuMu instance N" to "<Farm>: farming starts on instance N" (MuMu boot and
 -- ADB connect). NULL when the visit's own launch wasn't seen (the instance was already running,

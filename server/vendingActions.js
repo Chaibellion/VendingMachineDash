@@ -10,23 +10,35 @@
 // stored under its own key, shown with a name made from the key ("newthing" ->
 // "Newthing", "auto_rally" -> "Auto Rally") and sorted after the known ones. To give it
 // a better name or place, add one line below.
+//
+// `short` is for narrow column titles (Action Config), only where the name is too long for one.
 const ACTIONS = [
   { key: 'codes', name: 'Gift Codes' },
+  { key: 'wolfking', name: 'Wolf King' },
   { key: 'mail', name: 'Mail' },
   { key: 'gifts', name: 'Tribe Gifts' },
   { key: 'tech', name: 'Tribe Tech' },
   { key: 'summon', name: 'Hero Summon' },
   { key: 'prosperity', name: 'Prosperity' },
-  { key: 'resources', name: 'Resource Count' },
+  { key: 'dungeon', name: 'Mystic Realm' },
+  { key: 'dailypack', name: 'Daily Pack' },
+  { key: 'monthlypack', name: 'Monthly Pack' },
+  { key: 'resources', name: 'Resource Count', short: 'Resources' },
   { key: 'build', name: 'Build' },
   { key: 'research', name: 'Research' },
   { key: 'train', name: 'Train' },
-  { key: 'mercenaries', name: 'Mercenaries' },
+  { key: 'mercenaries', name: 'Mercenaries', short: 'Mercs' },
+  { key: 'dragon', name: 'Dragon Cave' },
   { key: 'tribeshop', name: 'Tribe Shop' },
-  { key: 'prosperityshop', name: 'Prosperity Shop' },
+  { key: 'prosperityshop', name: 'Prosperity Shop', short: 'Prosp. Shop' },
+  { key: 'divination', name: 'Divination Shack', short: 'Divination' },
   { key: 'buffs', name: 'Buffs' },
+  { key: 'staging', name: 'Staging Post' },
   { key: 'mine', name: 'Tribe Mine' },
+  { key: 'rune', name: 'Rune Search' },
   { key: 'gather', name: 'Gather' },
+  { key: 'caravan', name: 'Caravan' },
+  { key: 'quests', name: 'Quests' },
   { key: 'niflung', name: 'Niflung Hunt' },
 ];
 
@@ -41,10 +53,6 @@ function actionKey(name) {
     .replace(/^_+|_+$/g, '');
 }
 
-function isKnownAction(key) {
-  return BY_KEY.has(key);
-}
-
 function actionName(key) {
   const known = BY_KEY.get(key);
   if (known) return known.name;
@@ -55,6 +63,12 @@ function actionName(key) {
     .join(' ');
 }
 
+// The name for a narrow column title: the short one where there is one.
+function actionShortName(key) {
+  const known = BY_KEY.get(key);
+  return (known && known.short) || actionName(key);
+}
+
 // Sort comparator: known actions in routine order, then new ones alphabetically.
 function compareActions(a, b) {
   const oa = BY_KEY.has(a) ? BY_KEY.get(a).order : Infinity;
@@ -62,4 +76,4 @@ function compareActions(a, b) {
   return oa === ob ? a.localeCompare(b) : oa - ob;
 }
 
-module.exports = { ACTIONS, actionKey, actionName, isKnownAction, compareActions };
+module.exports = { ACTIONS, actionKey, actionName, actionShortName, compareActions };

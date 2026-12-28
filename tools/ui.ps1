@@ -25,6 +25,19 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+[Windows.Forms.Application]::EnableVisualStyles()
+. (Join-Path $PSScriptRoot 'common.ps1')
+
+# Not from inside the ZIP or a temporary folder. A dashboard that already runs from one can still
+# change its password or undo an update.
+$folderProblem = Get-FolderProblem
+if ($folderProblem -and ($Mode -in 'Install', 'Update' -or -not (Test-Path (Get-EnvPath)))) {
+    if ($SelfTest) { Write-Host $folderProblem; exit 1 }
+    [Windows.Forms.MessageBox]::Show($folderProblem, 'VendingDash Setup', 'OK', 'Warning') | Out-Null
+    exit 1
+}
+
 # Administrator rights: ask once, then run this window again with them.
 $me = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $SelfTest -and -not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -32,10 +45,6 @@ if (-not $SelfTest -and -not $me.IsInRole([Security.Principal.WindowsBuiltInRole
     try { Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList $argsList } catch { }
     exit
 }
-
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-[Windows.Forms.Application]::EnableVisualStyles()
-. (Join-Path $PSScriptRoot 'common.ps1')
 
 # --- Look ---------------------------------------------------------------------------------------
 

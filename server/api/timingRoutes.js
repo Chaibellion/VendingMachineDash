@@ -1,19 +1,13 @@
 'use strict';
 
-const { characterLabel } = require('./characters');
+const { characterFields } = require('./characters');
 const express = require('express');
 const { resolveFilteredFarmIds } = require('./scope');
 const { median } = require('./statusCalculator');
-const { displayNameForActionKey, sortActionKeys } = require('./actionKeyNames');
+const { sortActionKeys } = require('./actionKeyNames');
+const { RANGE_MS } = require('./ranges');
+const { actionName } = require('../vendingActions');
 
-const RANGE_MS = {
-  '24h': 24 * 60 * 60 * 1000,
-  '48h': 2 * 24 * 60 * 60 * 1000,
-  '7d': 7 * 24 * 60 * 60 * 1000,
-  '30d': 30 * 24 * 60 * 60 * 1000,
-  '90d': 90 * 24 * 60 * 60 * 1000,
-  all: null,
-};
 const OUTLIER_MULTIPLIER = 1.5;
 
 function buildTimingRouter(db) {
@@ -34,10 +28,9 @@ function buildTimingRouter(db) {
   const recoveryRowsForFarmAll = db.prepare(
     `SELECT reason, occurred_at FROM recovery_events WHERE farm_id = ? ORDER BY occurred_at DESC`,
   );
-  // Two-character split: a merged account (one farm with characters rows) reports
-  // timings per character. Farms without characters rows stay account-level.
+  // Timings per character; a farm without characters yet stays account-level.
   const charactersForFarm = db.prepare(
-    `SELECT id, position, name FROM active_characters WHERE farm_id = ? ORDER BY position`,
+    `SELECT id, position, name, game_id, new_since FROM active_characters WHERE farm_id = ? ORDER BY position`,
   );
   const timingsForCharSince = db.prepare(
     `SELECT action_key, duration_seconds FROM action_timings WHERE farm_id = ? AND character_id = ? AND ts >= ?`,
@@ -51,18 +44,18 @@ function buildTimingRouter(db) {
 
   router.get('/timing', (req, res) => {
     const range = Object.hasOwn(RANGE_MS, req.query.range) ? req.query.range : '7d';
-    const since = RANGE_MS[range] === null ? null : Date.now() - RANGE_MS[range];
+    const now = Date.now();
+    const since = RANGE_MS[range] === null ? null : now - RANGE_MS[range];
     const farmIds = resolveFilteredFarmIds(db, req);
 
-    // One entity per character for merged accounts, one account-level entity otherwise.
+    // One entity per character.
     const entities = [];
     for (const farmId of farmIds) {
       const chars = charactersForFarm.all(farmId);
       if (chars.length) {
-        for (const c of chars)
-          entities.push({ farmId, characterId: c.id, character: c, characterCount: chars.length });
+        for (const c of chars) entities.push({ farmId, characterId: c.id, character: c, characters: chars });
       } else {
-        entities.push({ farmId, characterId: null, character: null, characterCount: 0 });
+        entities.push({ farmId, characterId: null, character: null, characters: [] });
       }
     }
 
@@ -95,7 +88,7 @@ function buildTimingRouter(db) {
       fleetMedians[key] = median(all);
     }
 
-    const matrix = perFarmDurations.map(({ farmId, characterId, character, characterCount, byAction }) => {
+    const matrix = perFarmDurations.map(({ farmId, characterId, character, characters, byAction }) => {
       const info = farmInfo.get(farmId);
       const cells = {};
       for (const key of actionKeys) {
@@ -110,8 +103,9 @@ function buildTimingRouter(db) {
       const allRecoveryRows =
         since === null ? recoveryRowsForFarmAll.all(farmId) : recoveryRowsForFarmSince.all(farmId, since);
       // recovery_events has no character_id, so attribute each recovery to whichever
-      // character was last active at that moment (account-level for non-merged farms).
+      // character was last active at that moment; an only character has them all.
       const recoveryRows = allRecoveryRows.filter((r) => {
+        if (characters.length < 2) return true;
         const at = characterAtTime.get(farmId, r.occurred_at);
         const owner = at ? at.character_id : null;
         return owner === characterId;
@@ -127,21 +121,22 @@ function buildTimingRouter(db) {
       };
       return {
         farm_id: farmId,
-        name: characterLabel(character, info.name),
+        name: info.name,
         account_name: info.name,
         owner_name: info.owner_name,
         row_key: characterId === null ? farmId : `${farmId}:${characterId}`,
-        is_character: characterId !== null,
-        character_id: characterId,
-        character_position: character ? character.position : null,
-        character_count: characterCount,
+        is_character: false,
+        character_id: null,
+        character_position: null,
+        character_count: 0,
+        ...(character ? characterFields(character, characters, info.name, now) : {}),
         cells,
         recoveries: recoveryRows.length,
         recovery_detail,
       };
     });
 
-    // Fleet-wide recovery roll-up (spec §11): which farms recovered, how often,
+    // Fleet-wide recovery roll-up: which farms recovered, how often,
     // with which reasons, and when last — for the Performance page's Recoveries
     // section. Only farms with at least one recovery in range are listed.
     const recoveryByFarm = matrix
@@ -154,6 +149,7 @@ function buildTimingRouter(db) {
         row_key: f.row_key,
         is_character: f.is_character,
         character_position: f.character_position,
+        character_count: f.character_count,
         count: f.recovery_detail.count,
         last_at: f.recovery_detail.last_at,
         reasons: f.recovery_detail.reasons,
@@ -176,7 +172,7 @@ function buildTimingRouter(db) {
 
     res.json({
       range,
-      action_keys: actionKeys.map((key) => ({ action_key: key, name: displayNameForActionKey(key) })),
+      action_keys: actionKeys.map((key) => ({ action_key: key, name: actionName(key) })),
       fleet_medians: fleetMedians,
       matrix,
       recoveries,

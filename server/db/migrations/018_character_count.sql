@@ -1,4 +1,4 @@
--- Two-character farms follow the bot's own setting (docs/Characters.md).
+-- Two-character farms follow the bot's own setting.
 -- farms.character_count: 1 or 2, from the bot's SecondCharacter (sent by the shipper); NULL until
 -- the shipper sends it, when the "First+Second" farm name decides as before.
 ALTER TABLE farms ADD COLUMN character_count INTEGER;

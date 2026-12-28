@@ -7,12 +7,12 @@
     Update:
       1. Asks GitHub for the newest release and shows what changed; asks before going on.
       2. Pauses the VendingDash tasks (Vending Machine itself keeps running).
-      3. Backs up the database, .env, the shipper's position and the current program files to
+      3. Backs up the database, custom themes, .env, the shipper's position and the current program files to
          backups\pre-update-<time>-from-<version>\ (the newest 3 are kept).
       4. Replaces the program files (never .env, data\, logs\, backups\).
       5. Installs libraries if they changed, updates the database, re-registers the tasks.
       6. Starts everything and checks the dashboard answers with the new version.
-    Undo (-Undo): puts back the program files, database, .env and shipper position from the newest
+    Undo (-Undo): puts back the program files, database, custom themes, .env and shipper position from the newest
     pre-update backup, then starts everything again. Bot lines from after that backup are simply
     sent again by the shipper.
     Everything is logged to logs\update-*.log.
@@ -38,6 +38,7 @@ param(
 $script:Unattended = [bool]$Unattended
 . (Join-Path $PSScriptRoot 'common.ps1')
 Assert-Admin
+Assert-InstallFolder
 Start-Log 'update'
 
 $Manifest = 'release-files.txt'
@@ -119,7 +120,8 @@ function Invoke-Undo {
     $db = Join-Path $script:Root 'data\vendingdash.sqlite'
     Remove-Item "$db-wal", "$db-shm" -Force -ErrorAction SilentlyContinue
     Copy-Item (Join-Path $backup.FullName 'vendingdash.sqlite') $db -Force
-    foreach ($f in @('shipper-state.json', 'install.json')) {
+    # themes.json was copied by backupDatabase.js, when there were custom themes.
+    foreach ($f in @('shipper-state.json', 'install.json', 'themes.json')) {
         $saved = Join-Path $backup.FullName $f
         if (Test-Path $saved) { Copy-Item $saved (Join-Path $script:Root "data\$f") -Force }
     }
@@ -137,7 +139,18 @@ function Invoke-Update {
     if (-not $repo -or $repo -eq 'OWNER/REPO') { throw 'release.json does not say which GitHub repository to update from.' }
     $current = Get-InstalledVersion
     $api = "https://api.github.com/repos/$repo/releases/" + $(if ($Version) { "tags/v$($Version.TrimStart('v'))" } else { 'latest' })
-    $release = Invoke-RestMethod $api -Headers @{ 'User-Agent' = 'VendingDash-updater'; 'Accept' = 'application/vnd.github+json' }
+    try {
+        $release = Invoke-RestMethod $api -Headers @{ 'User-Agent' = 'VendingDash-updater'; 'Accept' = 'application/vnd.github+json' }
+    } catch {
+        $code = $null
+        if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+        if ($code -eq 404) {
+            if ($Version) { throw "There is no version $Version on $repo." }
+            Write-Ok "You have $current. No update has been published yet: nothing to do."
+            return
+        }
+        throw "Could not reach GitHub to look for updates: $($_.Exception.Message)"
+    }
     $next = $release.tag_name.TrimStart('v')
     Write-Host "You have $current. Release: $next." -ForegroundColor Cyan
     if ($next -eq $current -and -not $Force) { Write-Ok 'Already up to date.'; return }
@@ -203,6 +216,7 @@ function Invoke-Update {
 }
 
 try {
+    Protect-InstallFolder # also for installs from before it existed
     if ($Undo) { Invoke-Undo } else { Invoke-Update }
 } catch {
     Write-Host ''

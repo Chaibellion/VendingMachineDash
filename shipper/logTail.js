@@ -21,11 +21,11 @@ function listLogFiles(dir) {
 }
 
 // Complete lines of `file` from byte `offset` on. Each line carries the byte offset just
-// after it, so progress can be saved line by line.
+// after it, so progress can be saved line by line. `start` is where reading began.
 function readCompleteLines(file, offset) {
   const size = fs.statSync(file).size;
   const start = offset > size ? 0 : offset; // file replaced or truncated: start over
-  if (size === start) return { lines: [], restarted: offset > size };
+  if (size === start) return { lines: [], start, restarted: offset > size };
   const buf = Buffer.alloc(size - start);
   const fd = fs.openSync(file, 'r');
   try {
@@ -44,7 +44,7 @@ function readCompleteLines(file, offset) {
     lines.push({ text, next: start + i + 1 });
     lineStart = i + 1;
   }
-  return { lines, restarted: offset > size };
+  return { lines, start, restarted: offset > size };
 }
 
 // The day files a first run starts from. historyDays: 0 (or unset) = only the newest file

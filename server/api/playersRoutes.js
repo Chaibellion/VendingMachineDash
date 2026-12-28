@@ -3,16 +3,18 @@
 const express = require('express');
 const crypto = require('crypto');
 const { globToRegExp } = require('./glob');
+const { PAGE_CHOICES, isPageList, playerPages } = require('../playerPages');
 
 function generateToken() {
-  return crypto.randomBytes(12).toString('hex'); // 24 hex characters, per Product Spec Section 4
+  return crypto.randomBytes(12).toString('hex'); // 24 hex characters
 }
 
 function buildPlayersRouter(db) {
   const router = express.Router();
+  const pages = playerPages(db);
 
   const listPlayers = db.prepare(`
-    SELECT p.id, p.name, p.token, p.is_operator, p.hidden, p.created_at,
+    SELECT p.id, p.name, p.token, p.is_operator, p.hidden, p.pages, p.created_at,
            -- Farm-level hide only, so a hidden player still shows how many farms they hide.
            (SELECT COUNT(*) FROM farms f WHERE f.player_id = p.id AND f.hidden = 0) AS farm_count,
            (SELECT MAX(ts) FROM access_log a WHERE a.player_id = p.id) AS last_accessed
@@ -21,7 +23,27 @@ function buildPlayersRouter(db) {
   `);
 
   router.get('/players', (req, res) => {
-    res.json({ players: listPlayers.all().map((p) => ({ ...p, hidden: !!p.hidden })) });
+    res.json({
+      // pages: the player's own list, or null when they follow the default.
+      players: listPlayers.all().map((p) => ({ ...p, hidden: !!p.hidden, pages: pages.own(p.pages) })),
+      page_choices: PAGE_CHOICES,
+      default_pages: pages.getDefault(),
+    });
+  });
+
+  // Which pages the player links show (server/playerPages.js): the default, and a player's own list.
+  router.put('/players/default-pages', (req, res) => {
+    const ids = req.body?.pages;
+    if (!isPageList(ids)) return res.status(400).json({ error: 'expected { pages: [page ids] }' });
+    pages.setDefault(ids);
+    res.json({ default_pages: pages.getDefault() });
+  });
+  router.patch('/players/:id/pages', (req, res) => {
+    const ids = req.body?.pages;
+    if (ids !== null && !isPageList(ids))
+      return res.status(400).json({ error: 'expected { pages: [page ids] | null }' });
+    if (!pages.setOwn(req.params.id, ids)) return res.status(404).json({ error: 'not found' });
+    res.json({ player_id: Number(req.params.id), pages: ids });
   });
 
   // Hide or restore a whole player (migration 023): the player's farms leave every page,
@@ -78,19 +100,28 @@ function buildPlayersRouter(db) {
   // Farm-level hide only: farms of a hidden player can still be (re)assigned by pattern.
   const allFarmNames = db.prepare(`SELECT id, name FROM farms WHERE hidden = 0`);
   const bulkAssign = db.prepare(`UPDATE farms SET player_id = ?, updated_at = ? WHERE id = ?`);
+  const farmsMatching = (pattern) => {
+    const regex = globToRegExp(pattern);
+    return allFarmNames.all().filter((f) => regex.test(f.name));
+  };
+  // What assign-bulk would assign, for its preview.
+  router.get('/farms/matching', (req, res) => {
+    const { pattern } = req.query;
+    if (typeof pattern !== 'string') return res.status(400).json({ error: 'expected ?pattern=' });
+    res.json({ matched: farmsMatching(pattern) });
+  });
   router.post('/farms/assign-bulk', (req, res) => {
     const { pattern, player_id } = req.body || {};
     if (typeof pattern !== 'string' || typeof player_id !== 'number') {
       return res.status(400).json({ error: 'expected { pattern: string, player_id: number }' });
     }
-    const regex = globToRegExp(pattern);
-    const matches = allFarmNames.all().filter((f) => regex.test(f.name));
+    const matches = farmsMatching(pattern);
     const now = Date.now();
     const apply = db.transaction(() => {
       for (const farm of matches) bulkAssign.run(player_id, now, farm.id);
     });
     apply();
-    res.status(200).json({ matched: matches.map((f) => ({ id: f.id, name: f.name })) });
+    res.status(200).json({ matched: matches });
   });
 
   return router;

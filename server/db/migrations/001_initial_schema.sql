@@ -1,6 +1,6 @@
 -- Servers registered in the system
--- (Currently always exactly one row — the CloudClusters BotDaddy server —
---  but kept as a table rather than hardcoded in case of future expansion.)
+-- (Currently always exactly one row, but kept as a table rather than hardcoded in case of
+-- future expansion.)
 CREATE TABLE servers (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -16,7 +16,7 @@ CREATE TABLE players (
   created_at INTEGER NOT NULL
 );
 
--- Farms (one row per BotDaddy account)
+-- Farms (one row per bot account)
 CREATE TABLE farms (
   id TEXT PRIMARY KEY,
   server_id TEXT NOT NULL REFERENCES servers(id),

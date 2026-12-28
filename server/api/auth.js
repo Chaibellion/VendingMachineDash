@@ -1,6 +1,6 @@
 'use strict';
 
-// Operator login backend (Product Spec Section 4/12): password hashed with
+// Operator login: password hashed with
 // Node's built-in scrypt (no extra dependency needed), long-lived signed
 // session cookie. Stateless by design — the cookie is just a signed expiry
 // timestamp, no server-side session table. That means "log out" only clears
@@ -10,7 +10,7 @@
 const crypto = require('crypto');
 
 const SESSION_COOKIE_NAME = 'vendingdash_session';
-const SESSION_MAX_AGE_MS = 60 * 24 * 60 * 60 * 1000; // 60 days — within spec's stated 30-90 day range
+const SESSION_MAX_AGE_MS = 60 * 24 * 60 * 60 * 1000; // 60 days
 
 function hmac(value, secret) {
   return crypto.createHmac('sha256', secret).update(value).digest('hex');
@@ -57,7 +57,11 @@ function parseCookies(header) {
   for (const part of header.split(';')) {
     const idx = part.indexOf('=');
     if (idx === -1) continue;
-    out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+    try {
+      out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+    } catch {
+      // Not one of ours: this dashboard only sets cookies that decode.
+    }
   }
   return out;
 }

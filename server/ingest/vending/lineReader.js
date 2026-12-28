@@ -6,7 +6,6 @@
 //   2026-11-20 15:22:08.851 +00:00 [INF] Cowboy Frog/0: resources "Success" — Food 98.4M, …
 // Anything without that prefix is a continuation of the previous entry: an exception
 // type and its stack frames, or the untimestamped per-turn summary line.
-// See docs/intake/Vending_Log_Report.md ("Line format").
 
 const ENTRY_RE =
   /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}\.\d{3}) ([+-]\d{2}:\d{2}) \[(VRB|DBG|INF|WRN|ERR|FTL)\] (.*)$/;

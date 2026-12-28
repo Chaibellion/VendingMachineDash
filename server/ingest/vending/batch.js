@@ -4,17 +4,16 @@
 // with, and the shared steps the entry handlers use (open/close turns, alerts, characters).
 // Everything that must outlive the batch lives in `state` (index.js).
 
-const { characterNames } = require('./eventMapper');
+const { characterStore } = require('../../characterStore');
+const { visitCharacters } = require('../../visitCharacters');
+const { maskEmails } = require('../../maskEmails');
 const { FarmResolver } = require('./farmResolver');
 const { prepareStatements } = require('./statements');
 
 // Some bot messages name the account's login email. Alerts and activity events can be
 // shown through player links, so emails are masked there (the raw line is kept as-is
 // in raw_log_lines, which only the operator can read).
-const EMAIL_RE = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
-function redact(text) {
-  return text.replace(EMAIL_RE, '<email>');
-}
+const redact = maskEmails;
 
 // A "routine starts" older than this belongs to an earlier, unfinished visit.
 const ROUTINE_START_MAX_AGE_MS = 3 * 60 * 60 * 1000;
@@ -53,13 +52,8 @@ function bootSeconds(launchedAt, startedAt) {
   return Math.round((startedAt - launchedAt) / 1000);
 }
 
-// "<name> · <message>" for a two-character farm's line; names come from "<first>+<second>".
-function withCharacterName(names, character, message) {
-  return `${names[character] ?? `Character ${character + 1}`} · ${message}`;
-}
-
 function createBatch(db, state) {
-  const farms = db.prepare('SELECT id, name, instance_id, character_count FROM farms').all();
+  const farms = db.prepare('SELECT id, name, instance_id FROM farms').all();
   const resolver = new FarmResolver(farms);
   if (state.resolver) resolver.restore(state.resolver);
   const stmt = prepareStatements(db);
@@ -74,22 +68,20 @@ function createBatch(db, state) {
     resolver,
     openRun,
     farmName: new Map(farms.map((f) => [f.id, f.name])),
-    farmCharacterCount: new Map(farms.map((f) => [f.id, f.character_count])),
     farmInstance: new Map(farms.map((f) => [f.id, f.instance_id])),
-    // The character the current line is about ("<Farm>/<c>: …"), so a warning or alert on
-    // a two-character farm says which character it was ("Tadpole 38 · Train failed — …").
-    lineCharacter: null, // { farmId, character } or null
-    characterCache: new Map(),
+    characters: characterStore(db),
+    visits: visitCharacters(db),
+    // The character the current line is about ("<Farm>/<c>: …"), so a warning or alert on a
+    // farm with several says which one it was ("Tadpole 38 · Train failed — …").
+    lineCharacter: null, // { farmId, character } or null; character = the slot <c>
   };
 }
 
 function withCharacter(b, farmId, message) {
   const lc = b.lineCharacter;
   if (!lc || !farmId || lc.farmId !== farmId) return message;
-  if (b.farmCharacterCount.get(farmId) === 1) return message;
-  const names = characterNames(b.farmName.get(farmId));
-  if (!names) return message;
-  return withCharacterName(names, lc.character, message);
+  const name = b.characters.nameInMessage(farmId, lc.character);
+  return name === null ? message : `${name} · ${message}`;
 }
 
 function logEvent(b, serverId, farmId, type, level, message, ts) {
@@ -100,6 +92,22 @@ function alert(b, serverId, farmId, type, message, level, ts) {
   const text = redact(withCharacter(b, farmId, message));
   const { lastInsertRowid } = b.stmt.insertAlert.run(farmId, serverId, type, text, level, ts);
   b.state.lastAlertId = lastInsertRowid;
+  b.state.lastAlertFarm = farmId;
+}
+
+// An alert that one unread copy per farm covers (logCategories.js `once`).
+function alertOnce(b, serverId, farmId, type, message, level, ts) {
+  if (b.stmt.unreadAlert.get(farmId, type)) b.state.lastAlertId = null;
+  else alert(b, serverId, farmId, type, message, level, ts);
+}
+
+// An alert at most once per farm in `ms`, read or not (logCategories.js `every`). A line about an
+// instance no farm is known for goes by its instance instead.
+function alertEvery(b, ms, serverId, farmId, type, message, level, ts) {
+  const instance = farmId ? null : message.match(/^Instance \d+:/);
+  const like = instance ? `${instance[0]}%` : '%';
+  if (b.stmt.recentAlert.get(farmId, type, ts - ms, like)) b.state.lastAlertId = null;
+  else alert(b, serverId, farmId, type, message, level, ts);
 }
 
 function farmOf(b, name) {
@@ -117,12 +125,14 @@ function prefixFarm(b, message) {
   return m ? b.resolver.farmByName(m[1]) : null;
 }
 
+// Every visit ends here, whatever ended it.
 function closeRun(b, farmId, ts, status, reason) {
   const run = b.openRun.get(farmId);
   if (!run) return null;
   const duration = Math.round((ts - run.startedAt) / 1000);
   if (status) b.stmt.closeRun.run(ts, duration, status, reason, run.id);
   else b.stmt.closeRunKeepStatus.run(ts, duration, run.id);
+  b.visits.settle(run.id);
   b.openRun.delete(farmId);
   b.state.lastClosedRun = { farmId, id: run.id };
   return duration;
@@ -153,17 +163,28 @@ function closeAllRuns(b, ts, reason) {
   for (const farmId of [...b.openRun.keys()]) closeRun(b, farmId, ts, 'aborted', reason);
 }
 
-// Several accounts can share one instance (the mik farms): the bot plays them one
+// Several accounts can share one instance: the bot plays them one
 // after another, swapping IGG IDs, and writes a single "turn done" at the end, under
 // the instance's first account. So the farm playing on an instance is tracked: the
 // next account's "farming starts" ends the previous account's visit, and "turn done"
 // ends the visit of whichever account is on the instance. After a dashboard restart
-// the farms table's instance numbers stand in for the lost tracking.
+// the farms table's instance numbers stand in for the lost tracking. An account whose login
+// Cloudflare held up is played last, with no "farming starts" of its own (takeInstance).
 function farmOnInstance(b, instance) {
   const tracked = b.state.instanceTurn.get(instance);
   if (tracked && b.openRun.has(tracked)) return tracked;
   for (const farmId of b.openRun.keys()) if (b.farmInstance.get(farmId) === instance) return farmId;
   return null;
+}
+
+// A farm starts a routine without a visit under way: it is the one on its instance now, so the
+// visit of the account before it ends, and "turn done" will end this one.
+function takeInstance(b, farmId, serverId, ts) {
+  const instance = b.farmInstance.get(farmId) ?? null;
+  if (instance === null || b.openRun.has(farmId)) return;
+  const before = farmOnInstance(b, instance);
+  if (before) closeUnfinishedRun(b, before, serverId, ts);
+  b.state.instanceTurn.set(instance, farmId);
 }
 
 // A turn whose start we never saw (first ingest joining mid-turn) still gets a run,
@@ -176,23 +197,9 @@ function runFor(b, farmId, serverId, ts) {
   return b.openRun.get(farmId);
 }
 
-// Two-character farms get one characters row per character (position = character
-// index + 1, named from a "<first>+<second>" farm name); results are then attributed
-// per character. A one-character farm stays farm-level (NULL), as the dashboard
-// expects (docs/Characters.md). The bot's own setting (farms.character_count) decides;
-// without it, the name does, and a second character seen in the log still gets its rows.
-function characterIdFor(b, farmId, character) {
-  const names = characterNames(b.farmName.get(farmId));
-  const count = b.farmCharacterCount.get(farmId);
-  if (count === 1) return null;
-  if (count == null && !names && character === 0) return null;
-  const position = character + 1;
-  const key = `${farmId}:${position}`;
-  if (!b.characterCache.has(key)) {
-    b.stmt.insertCharacter.run(farmId, position, names ? (names[character] ?? null) : null, Date.now());
-    b.characterCache.set(key, b.stmt.selectCharacter.get(farmId, position).id);
-  }
-  return b.characterCache.get(key);
+// The character in the line's slot (server/characterStore.js). Every result belongs to one.
+function characterIdFor(b, farmId, slot, ts) {
+  return b.characters.characterFor(farmId, slot, ts);
 }
 
 module.exports = {
@@ -202,9 +209,10 @@ module.exports = {
   skipReason,
   routineStartedAt,
   bootSeconds,
-  withCharacterName,
   logEvent,
   alert,
+  alertOnce,
+  alertEvery,
   farmOf,
   farmOrInstance,
   prefixFarm,
@@ -213,6 +221,7 @@ module.exports = {
   closeUnfinishedRun,
   closeAllRuns,
   farmOnInstance,
+  takeInstance,
   runFor,
   characterIdFor,
 };

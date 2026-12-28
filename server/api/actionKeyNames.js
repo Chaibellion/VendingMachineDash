@@ -1,26 +1,22 @@
 'use strict';
 
-// Display names for action keys. Vending Machine's actions come from the single list in
-// server/vendingActions.js (new bot actions get a name made from their key); the few
-// names below come from the previous bot and stay for data recorded in its format.
-const { actionName, isKnownAction, compareActions } = require('../vendingActions');
+// Titles and order for lists of actions. The actions themselves: server/vendingActions.js.
+const { actionShortName, compareActions } = require('../vendingActions');
 
-const LEGACY_NAMES = {
-  collect_mail: 'Collect Mail',
-  prosperity_merchant: 'Prosperity Merchant',
-  dailies: 'Dailies',
-  tribe: 'Tribe',
-  tribe_mine: 'Tribe Mine',
-  upgrade: 'Upgrade',
-  divination: 'Divination',
-};
-
-function displayNameForActionKey(key) {
-  if (isKnownAction(key)) return actionName(key);
-  return LEGACY_NAMES[key] || actionName(key);
+// Column titles for a list of actions, as { key: title }. No two are the same: a title already
+// taken gets its key added.
+function columnTitles(keys) {
+  const titles = {};
+  const taken = new Set();
+  for (const key of keys) {
+    const title = actionShortName(key);
+    titles[key] = taken.has(title.toLowerCase()) ? `${title} (${key})` : title;
+    taken.add(titles[key].toLowerCase());
+  }
+  return titles;
 }
 
 // Order for lists of actions (Actions and Timing pages): the bot's routine order.
 const sortActionKeys = (keys) => [...keys].sort(compareActions);
 
-module.exports = { displayNameForActionKey, sortActionKeys };
+module.exports = { columnTitles, sortActionKeys };

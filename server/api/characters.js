@@ -1,14 +1,21 @@
 'use strict';
 
-// Shared rules for two-character farms (docs/Characters.md). Readers take characters from
-// the active_characters view; this names them the same way on every page.
+// What every page says about a farm's characters. Readers take them from the
+// active_characters view; names come from server/characterStore.js.
 
-// A character's display name: its own name, else the farm's name for the first character
-// and "<farm> · 2nd" for the second, until the bot's log names it.
-function characterLabel(character, farmName) {
-  if (!character) return farmName;
-  if (character.name) return character.name;
-  return character.position === 2 ? `${farmName} · 2nd` : farmName;
+const { characterLabels, isNew } = require('../characterStore');
+
+// The shared fields of a character's row. `characters` are the farm's active ones, in order.
+function characterFields(c, characters, farmName, now) {
+  return {
+    is_character: characters.length > 1, // one of several: the page shows how many
+    character_id: c.id,
+    character_position: c.position,
+    character_name: c.name,
+    character_count: characters.length,
+    is_new: isNew(c, now),
+    name: characterLabels(characters, farmName).get(c.id),
+  };
 }
 
-module.exports = { characterLabel };
+module.exports = { characterFields };

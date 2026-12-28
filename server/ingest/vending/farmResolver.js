@@ -2,7 +2,7 @@
 
 // Works out which dashboard farm a Vending Machine line belongs to.
 //
-// Vending Machine names a farm four ways (docs/intake/Vending_Log_Report.md):
+// Vending Machine names a farm four ways:
 //   "<Farm>/<c>: …"  "<Farm>: …"  "Instance N …"  "… on 127.0.0.1:<port>"
 // Names are matched case-insensitively against the farms table (filled by the
 // shipper's /ingest/profile push). Instance numbers come from the farms table and

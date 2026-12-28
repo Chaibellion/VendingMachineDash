@@ -2,19 +2,17 @@
 
 const { buildStatusCalculator } = require('./statusCalculator');
 const { buildRallyAlerts } = require('./rallyAlerts');
+const { characterStore } = require('../characterStore');
+const { dashboardSettings } = require('../dashboardSettings');
 
-// How many aborted turns in an hour raise an alert. Set from .env (ABORT_SPIKE_THRESHOLD)
-// so it can be tuned without a code change; 5 until real data says otherwise.
-const ABORT_SPIKE_THRESHOLD = Number(process.env.ABORT_SPIKE_THRESHOLD) || 5;
-const SERVER_DOWN_MS = 30 * 60 * 1000;
-const ONE_HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
-// Dashboard-calculated alerts (Section 13, stream 1) — state checks, meant to be
+// Dashboard-calculated alerts — state checks, meant to be
 // re-run whenever fresh data comes in (called after each ingest) rather than
 // computed lazily per page view, so "when was this created" stays meaningful.
 function buildAlertsEngine(db) {
   const { computeForFarm } = buildStatusCalculator(db);
-  // "late" and "slow" alerts are off until the farm list and cycle times settle (owner, 2026-12-05);
+  // "late" and "slow" alerts are off until the farm list and cycle times settle;
   // they will be reworked for Vending Machine, then switched back on with CYCLE_ALERTS=on in .env.
   // The farm status on Home (running / slow / late) is not affected.
   const cycleAlerts = process.env.CYCLE_ALERTS === 'on';
@@ -26,20 +24,18 @@ function buildAlertsEngine(db) {
   const newestAlertOfType = db.prepare(
     `SELECT created_at FROM alerts WHERE farm_id = ? AND type = ? ORDER BY created_at DESC LIMIT 1`,
   );
-  const newestServerAlertOfType = db.prepare(
-    `SELECT created_at FROM alerts WHERE farm_id IS NULL AND type = ? ORDER BY created_at DESC LIMIT 1`,
-  );
   const insertAlert = db.prepare(
     `INSERT INTO alerts (farm_id, server_id, type, message, level, source, created_at) VALUES (?, ?, ?, ?, ?, 'dashboard', ?)`,
   );
   const recoveriesInWindow = db.prepare(
     `SELECT COUNT(*) as n FROM recovery_events WHERE farm_id = ? AND occurred_at >= ?`,
   );
-  const serverRowStmt = db.prepare(`SELECT * FROM servers WHERE id = ?`);
+  const settings = dashboardSettings(db);
   // Auto Rally's own checks (rallyAlerts.js).
   const checkRallyAlerts = buildRallyAlerts(db);
 
   function generateStateAlerts(serverId = 'main', now = Date.now()) {
+    const recoveryLimit = settings.get('recovery_alert_count');
     for (const farm of allFarms.all()) {
       // Inactive farms are intentionally off — nothing to check on, so they never
       // generate late/slow alerts regardless of what the underlying numbers say.
@@ -82,25 +78,23 @@ function buildAlertsEngine(db) {
             const usualMin = calc.cycleDurationMedian ? Math.round(calc.cycleDurationMedian / 60) : null;
             const detail =
               usualMin != null
-                ? calc.slowRun.openRun
-                  ? `Current run is already ${slowMin}m in, past its usual ~${usualMin}m`
-                  : `A recent cycle took ${slowMin}m, above its usual ~${usualMin}m`
-                : `Recent cycle time is above this farm's own usual pace`;
+                ? `A recent visit took ${slowMin}m, above its usual ~${usualMin}m`
+                : `Recent visits are longer than this farm's own usual`;
             insertAlert.run(farm.id, serverId, 'slow', detail, 'warning', now);
           }
         }
       }
 
-      const recoveries = recoveriesInWindow.get(farm.id, now - ONE_HOUR_MS).n;
-      if (recoveries > ABORT_SPIKE_THRESHOLD) {
-        // At most one spike alert per rolling hour, even after acknowledge.
+      const recoveries = recoveriesInWindow.get(farm.id, now - DAY_MS).n;
+      if (recoveries >= recoveryLimit) {
+        // At most one per farm in 24 hours, even after acknowledge, so no recovery counts twice.
         const lastSpike = newestAlertOfType.get(farm.id, 'abort_spike');
-        if (!lastSpike || lastSpike.created_at <= now - ONE_HOUR_MS) {
+        if (!lastSpike || lastSpike.created_at <= now - DAY_MS) {
           insertAlert.run(
             farm.id,
             serverId,
             'abort_spike',
-            `${recoveries} recoveries in the last hour (threshold: ${ABORT_SPIKE_THRESHOLD})`,
+            `${recoveries} recoveries in the last 24 hours (alerts from ${recoveryLimit})`,
             'warning',
             now,
           );
@@ -109,27 +103,12 @@ function buildAlertsEngine(db) {
     }
 
     checkRallyAlerts(serverId, now);
-
-    const server = serverRowStmt.get(serverId);
-    if (server && server.last_ingest_at && now - server.last_ingest_at > SERVER_DOWN_MS) {
-      // One alert per outage. last_ingest_at freezes while the server is down, so
-      // any alert already created after it covers this same outage; when ingest
-      // resumes last_ingest_at moves past the alert and a later outage alerts again.
-      const lastDown = newestServerAlertOfType.get('server_down');
-      if (!lastDown || lastDown.created_at < server.last_ingest_at) {
-        insertAlert.run(
-          null,
-          serverId,
-          'server_down',
-          `No data received from the server in over 30 minutes`,
-          'error',
-          now,
-        );
-      }
-    }
+    characterStore(db).settleDoubles(now);
+    characterStore(db).retireUnseen(now);
+    // "No data" can't be noticed here, where data has just come in: serverDown.js.
   }
 
-  return { generateStateAlerts, ABORT_SPIKE_THRESHOLD };
+  return { generateStateAlerts };
 }
 
 module.exports = { buildAlertsEngine };

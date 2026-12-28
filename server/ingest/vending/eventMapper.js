@@ -5,10 +5,10 @@
 // changes in the dashboard's tables.
 //
 // Farm names are captured as written; farmResolver.js checks them against the known
-// farms. "<Farm>/<c>" is a farm plus its character index: 0 = the first (left-card)
-// character, 1 = the second. A two-character farm is named "<first>+<second>".
+// farms. "<Farm>/<c>" is a farm plus the slot of the character it is about: 0, 1, 2, …
+// (server/characterStore.js knows which character is in it).
 //
-// Two log generations are understood (docs/intake/Vending_Log_Report.md):
+// Two log generations are understood:
 //   0.9.x  "Instance 5: farming Cowboy Frog"            "Instance 5: turn done"
 //   1.0.x  "Cowboy Frog: farming starts on instance 5"  "Cowboy Frog: Instance 5: turn done"
 // 1.0.x also prefixes most emulator lines with the farm name ("Cowboy Frog: Launching …").
@@ -17,6 +17,8 @@
 const FARM = '(?:(.+?)(?:\\/\\d+)?: )?';
 const rx = (body) => new RegExp(`^${FARM}${body}$`);
 const farmOrNull = (m) => m[1] || null;
+const deviceIdOrNull = (text) => (/^[0-9a-f-]{36}$/i.test(text) ? text : null);
+const MB_PER = { KB: 1 / 1024, MB: 1, GB: 1024 };
 
 const RULES = [
   { type: 'appStart', re: /^VendingMachine (\S+) starting$/, map: (m) => ({ version: m[1] }) },
@@ -130,6 +132,22 @@ const RULES = [
     map: (m) => ({ farm: m[1], cause: m[2], recovery: m[3] }),
   },
   {
+    type: 'characterRead',
+    re: /^(.+?)\/(\d+): in-game ID (\d+) \((.*)\)$/,
+    map: (m) => ({ farm: m[1], character: Number(m[2]), gameId: m[3], name: m[4].trim() || null }),
+  },
+  // Seen on opening one of the game's tribe screens.
+  {
+    type: 'noTribe',
+    re: /^(.+?)\/(\d+): The character on \S+ is in no tribe\b/,
+    map: (m) => ({ farm: m[1], character: Number(m[2]) }),
+  },
+  {
+    type: 'starredCount',
+    re: /^(.+?): Starred characters on Manage Characters: .*\(the game counts (\d+)\)$/,
+    map: (m) => ({ farm: m[1], count: Number(m[2]) }),
+  },
+  {
     type: 'accountCheck',
     re: /^(.+?)(?:\/\d+)?: IGG ID logged in now (\d+), wanted (\d+)$/,
     map: (m) => ({ farm: m[1], now: m[2], wanted: m[3] }),
@@ -143,6 +161,38 @@ const RULES = [
     type: 'otherDevice',
     re: /^(.+?)(?:\/\d+)?: The account on \S+ was logged in on another device/,
     map: (m) => ({ farm: m[1] }),
+  },
+
+  // Bot 1.1: each turn says which device ID, account and game version it runs with.
+  {
+    type: 'deviceInfo',
+    re: /^(.+?): game device ID (\S+), IGG ID \S+, game (\S+) on instance (\d+); last logout by the game: (.+)$/,
+    map: (m) => ({
+      farm: m[1],
+      deviceId: deviceIdOrNull(m[2]),
+      gameVersion: /^\d/.test(m[3]) ? m[3] : null,
+      instance: Number(m[4]),
+      lastLogout: m[5] === 'none' ? null : m[5],
+    }),
+  },
+  // "instance 26 and instance 25 use the same game device ID <id>": the first one is on now.
+  {
+    type: 'deviceShared',
+    re: rx('instance (\\d+) and instance (\\d+) use the same game device ID ([0-9a-f-]{36})\\b.*'),
+    map: (m) => ({ farm: farmOrNull(m), instance: Number(m[2]), other: Number(m[3]), deviceId: m[4] }),
+  },
+  {
+    type: 'deviceNew',
+    re: rx('instance (\\d+) has a new device ID\\b.*'),
+    map: (m) => ({ farm: farmOrNull(m), instance: Number(m[2]) }),
+  },
+
+  // Bot 1.1: the PC at bot start, and disk space won back from an instance.
+  { type: 'pcSummary', re: /^This PC: (.+)$/, map: (m) => ({ summary: m[1] }) },
+  {
+    type: 'reclaim',
+    re: rx('Instance (\\d+): reclaim: .+: ([\\d.]+) (KB|MB|GB) freed\\b.*'),
+    map: (m) => ({ instance: Number(m[2]), freedMb: Math.round(Number(m[3]) * MB_PER[m[4]]) }),
   },
 
   // Emulator plumbing, used to attribute screen-level lines ("… on 127.0.0.1:16544").
@@ -196,22 +246,24 @@ function classify(message) {
 const { actionKey: actionKeyFor } = require('../../vendingActions');
 
 // The city facts at the end of a successful resource count:
-// "Food 98.4M, …; city level 23, tribe [SAGE], Tribe Hall 23." -> { cityLevel, tribe, tribeHall }.
+// "Food 98.4M, …; city level 23, tribe [SAGE], Tribe Hall 23." -> { cityLevel, tribeHall }
+// (the tribe is read by parseTribe).
 // A city level below the Tribe Hall level is a misread (the Tribe Hall can't outgrow the
 // city; seen on 2026-12-04: "city level 2 … Tribe Hall 23") and is dropped.
 function parseCityInfo(detail) {
-  const m = String(detail || '').match(/city level (\d+)(?:, tribe ([^,\s]+))?(?:, Tribe Hall (\d+))?/);
+  const m = String(detail || '').match(/city level (\d+)(?:, tribe [^,\s]+)?(?:, Tribe Hall (\d+))?/);
   if (!m) return null;
   const cityLevel = Number(m[1]);
-  const tribeHall = m[3] ? Number(m[3]) : null;
+  const tribeHall = m[2] ? Number(m[2]) : null;
   const plausible = cityLevel >= 1 && cityLevel <= 60 && (tribeHall === null || cityLevel >= tribeHall);
-  return { cityLevel: plausible ? cityLevel : null, tribe: m[2] || null, tribeHall };
+  return { cityLevel: plausible ? cityLevel : null, tribeHall };
 }
 
-// A two-character farm's character names, from "<first>+<second>"; null otherwise.
-function characterNames(farmName) {
-  const parts = typeof farmName === 'string' ? farmName.split('+').map((p) => p.trim()) : [];
-  return parts.length === 2 && parts.every(Boolean) ? parts : null;
+// The tribe in the same line, as the bot writes it: "[SAGE]"; null for "no tribe"; undefined
+// when the line doesn't mention one (not read that time).
+function parseTribe(detail) {
+  const m = String(detail || '').match(/[,;] (?:no tribe\b|tribe (\[[^\]]*\]))/);
+  return m ? (m[1] ?? null) : undefined;
 }
 
 // "127.0.0.1:16544" inside a screen-level message, or null.
@@ -220,4 +272,4 @@ function findAdbSerial(message) {
   return m ? m[1] : null;
 }
 
-module.exports = { classify, actionKeyFor, characterNames, parseCityInfo, findAdbSerial };
+module.exports = { classify, actionKeyFor, parseCityInfo, parseTribe, findAdbSerial };

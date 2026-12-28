@@ -3,13 +3,14 @@
     Installs or repairs VendingDash on this PC. Run by Install.cmd (as administrator).
 
 .DESCRIPTION
-    1. Checks Node.js (offers to install Node.js 26 from nodejs.org).
-    2. Installs the libraries (npm ci).
-    3. Writes .env the first time: finds Vending Machine's folder, asks for a dashboard password,
+    1. Locks this folder, so only administrators and SYSTEM can change it.
+    2. Checks Node.js (offers to install Node.js 26 from nodejs.org).
+    3. Installs the libraries (npm ci).
+    4. Writes .env the first time: finds Vending Machine's folder, asks for a dashboard password,
        makes the secrets. An existing .env is kept as it is.
-    4. Creates or updates the database.
-    5. Registers the scheduled tasks (dashboard, shipper, optional daily backup) and starts them.
-    6. Checks the dashboard answers and sends the first data.
+    5. Creates or updates the database.
+    6. Registers the scheduled tasks (dashboard, shipper, optional daily backup) and starts them.
+    7. Checks the dashboard answers and sends the first data.
     Safe to run again: it repairs and never deletes data. Everything is logged to logs\install-*.log.
 #>
 [CmdletBinding()]
@@ -28,12 +29,14 @@ param(
 $script:Unattended = [bool]$Unattended
 . (Join-Path $PSScriptRoot 'common.ps1')
 Assert-Admin
+Assert-InstallFolder
 # From the setup window the password waits on standard input. Read it before anything else runs,
 # so no program started later (npm, msiexec) can take it.
 if ($script:Unattended -and -not (Test-Path (Get-EnvPath))) { $script:PendingPassword = [Console]::In.ReadLine() }
 Start-Log 'install'
 try {
     Write-Host "VendingDash $(Get-InstalledVersion): install / repair in $script:Root" -ForegroundColor Cyan
+    Protect-InstallFolder
     Get-ChildItem -Path $script:Root -Recurse -File -Include *.ps1, *.cmd -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -notlike '*\node_modules\*' } | Unblock-File
 
@@ -58,6 +61,15 @@ try {
         if (-not $envNow['INGEST_TOKEN'] -or $envNow['INGEST_TOKEN'] -eq 'change-me') { Set-EnvValue 'INGEST_TOKEN' (New-Secret) }
         if (-not $envNow['SESSION_SECRET']) { Set-EnvValue 'SESSION_SECRET' (New-Secret) }
         if (-not $envNow['ADMIN_PASSWORD_HASH']) { Write-Warn 'No password set yet.'; Set-EnvValue 'ADMIN_PASSWORD_HASH' (Read-PasswordHash) }
+        # The folder was moved: the database came along, but .env still names the old place. That can
+        # still exist when the folder was copied out of a temporary one.
+        $here = Join-Path $script:Root 'data\vendingdash.sqlite'
+        $dbNow = $envNow['DATABASE_PATH']
+        $dbFile = "$dbNow" -replace '/', '\'
+        if ($dbNow -and (Test-Path $here) -and (-not (Test-Path $dbFile) -or (Test-TempFolder $dbFile))) {
+            Set-EnvValue 'DATABASE_PATH' ($here -replace '\\', '/')
+            Write-Ok 'This folder was moved: the database location is updated.'
+        }
         if (-not $envNow['VRBOT_DIR'] -or $envNow['VRBOT_DIR'] -like '*<your Windows user>*') {
             throw "VRBOT_DIR in .env doesn't point at Vending Machine's folder. Delete .env and run Install.cmd again."
         }

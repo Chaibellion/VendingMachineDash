@@ -1,6 +1,6 @@
 'use strict';
 
-// Per-tab cycle figures for the Home "Server cycle by tab" card (docs/Tab_Cycle_Plan.md §4).
+// Per-tab cycle figures for the Home "Server cycle by tab" card.
 //
 // A tab's farms are the switched-on, not-hidden farms whose farms.tab is that tab. Only a
 // farm's visits since it joined the tab (farms.tab_since) count, and only real visits
@@ -9,9 +9,10 @@
 //   this cycle      median gap between a farm's own consecutive visit starts, over the gaps
 //                   that ended in the last 24 h, or 2× the usual cycle if that is longer
 //   usual           the same gaps over 7 days (needs MIN_GAPS)
-//   expected        sum of each farm's median visit length ÷ the tab's workers: a forecast
-//                   for a tab that hasn't finished a round yet (farms with no visits yet
-//                   count at the tab's average visit length)
+//   expected        sum of each farm's average visit, boot included ÷ the tab's workers: a
+//                   forecast for a tab that hasn't finished a round yet (farms with no visits yet
+//                   count at the tab's average visit length). Averages, not medians: a round has
+//                   to fit the long visits too
 //   round           a real lap that resets: it starts at 0, each farm counts once the bot has
 //                   had a turn at it (a skipped turn counts: the bot reached it), and it ends
 //                   when every farm in the tab has been reached; the next starts with the next
@@ -30,6 +31,7 @@ const WORKER_CHANGE_SHOWN_FOR = 24 * HOUR;
 const ROUND_CAP = 2;
 const ROUND_CAP_MIN = 12 * HOUR;
 
+const mean = (values) => values.reduce((a, b) => a + b, 0) / values.length;
 const minutes = (ms) => (ms == null ? null : Math.round(ms / 60000));
 
 // Walks a tab's turns (oldest first, each { farm_id, started_at }) into rounds.
@@ -80,7 +82,7 @@ function buildTabSummary(db) {
   // Real visits, the one in progress included: its start counts for gaps and round %, its
   // (not yet known) length doesn't count for the expected round.
   const runsStmt = db.prepare(
-    `SELECT farm_id, started_at, duration_seconds FROM farm_runs
+    `SELECT farm_id, started_at, duration_seconds, boot_seconds FROM farm_runs
      WHERE status != 'aborted' AND (duration_seconds IS NOT NULL OR ended_at IS NULL) AND started_at >= ?
      ORDER BY started_at`,
   );
@@ -123,13 +125,15 @@ function buildTabSummary(db) {
       if (farmIds && !members.length) continue; // a player only sees tabs holding their farms
 
       const gaps = [];
-      const visitMedians = [];
+      const visitMeans = [];
       for (const f of members) {
         const v = visits.get(f.id) || [];
         for (let i = 1; i < v.length; i++)
           gaps.push({ ms: v[i].started_at - v[i - 1].started_at, at: v[i].started_at });
-        const m = median(v.map((r) => r.duration_seconds).filter((d) => d != null));
-        if (m != null) visitMedians.push(m);
+        const lengths = v
+          .filter((r) => r.duration_seconds != null)
+          .map((r) => r.duration_seconds + (r.boot_seconds ?? 0));
+        if (lengths.length) visitMeans.push(mean(lengths));
       }
 
       const usualMs = gaps.length >= MIN_GAPS ? median(gaps.map((g) => g.ms)) : null;
@@ -138,10 +142,9 @@ function buildTabSummary(db) {
       const currentMs = recent.length ? median(recent) : null;
 
       let expectedMs = null;
-      if (tab.workers > 0 && members.length && visitMedians.length) {
-        const avg = visitMedians.reduce((a, b) => a + b, 0) / visitMedians.length;
-        const total = visitMedians.reduce((a, b) => a + b, 0) + avg * (members.length - visitMedians.length);
-        expectedMs = (total * 1000) / tab.workers;
+      if (tab.workers > 0 && members.length && visitMeans.length) {
+        // A farm without a visit yet counts at the average, so the sum is average × farms.
+        expectedMs = (mean(visitMeans) * members.length * 1000) / tab.workers;
       }
 
       // Rounds start once the tab's line-up last changed (a farm joining starts a fresh round).

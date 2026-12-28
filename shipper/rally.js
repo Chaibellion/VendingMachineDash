@@ -1,7 +1,7 @@
 'use strict';
 
 // Vending Machine's rally.json (read only): one entry per rally character, rewritten at every
-// Auto Rally count reset. The infirmary is only found here (docs/Auto_Rally_Plan.md §3.5):
+// Auto Rally count reset. The infirmary is only found here:
 //   "Rally Farm/0": { "Refreshes": 181, "VisitedUtc": "2026-12-13T19:25:04.94Z",
 //     "Message": "Auto Rally refreshed (12/15 joined → 0). Infirmary 3 %/90 %.", … }
 // Energy and potions are left out: the rally profile spends no energy.
