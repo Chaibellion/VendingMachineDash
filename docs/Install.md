@@ -1,7 +1,7 @@
 # Install guide
 
 This puts the dashboard on your PC. It takes about 10 minutes, and you don't need to know anything technical.
-Do the steps in order. Version 1.0.0-rc.3.
+Do the steps in order. Version 1.0.0.
 
 **Before you start**
 

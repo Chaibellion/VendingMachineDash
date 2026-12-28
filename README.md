@@ -9,7 +9,7 @@ bot, never reads your account logins, and masks email addresses before anything 
 Everything stays on your PC unless you choose to put it online. Once a day it asks GitHub if there is a newer
 version; that sends nothing about you or your farms ([how to switch it off](docs/Updating.md)).
 
-Version 1.0.0-rc.3. What changed: [CHANGELOG.md](CHANGELOG.md).
+Version 1.0.0. What changed: [CHANGELOG.md](CHANGELOG.md).
 
 ## What you need
 

@@ -3,6 +3,11 @@
 What changed in each version of VendingDash. Each entry says if you need to do anything after
 updating (for example sign in again).
 
+## [1.0.0] - 2026-12-28
+
+The first official release. The program is the same as 1.0.0-rc.3, and from now on **`Update.cmd`** gets new versions.
+Coming from 1.0.0-rc.2? Read the 1.0.0-rc.3 part below: there is one step to do after updating.
+
 ## [1.0.0-rc.3] - 2026-12-28
 
 One step after updating: see **Security** below. You stay signed in, and the dashboard fills in what it can for earlier visits.
